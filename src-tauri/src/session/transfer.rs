@@ -7,6 +7,8 @@
 //! *which* files and folders take part and where they land.
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -81,6 +83,94 @@ pub fn validate_local_file_target(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// A uniquely-created sibling file used to stage a download before replacing
+/// its destination. Dropping it removes only the file this transfer created.
+pub struct LocalDownloadTemp {
+    path: PathBuf,
+}
+
+impl LocalDownloadTemp {
+    /// Creates a new sibling without truncating or colliding with an existing file.
+    pub fn create(target: &Path) -> Result<(Self, File)> {
+        validate_local_file_target(target)?;
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = target
+            .file_name()
+            .ok_or_else(|| AppError::new("local download target has no filename"))?;
+        for _ in 0..16 {
+            let temp = parent.join(format!(
+                ".{}.{}.part",
+                name.to_string_lossy(),
+                uuid::Uuid::new_v4()
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => return Ok((Self { path: temp }, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(AppError::new("could not create a unique local download file"))
+    }
+
+    /// Replaces the destination only after the staged file has been flushed.
+    pub fn commit(self, target: &Path) -> Result<()> {
+        validate_local_file_target(target)?;
+        replace_local_file(&self.path, target)?;
+        Ok(())
+    }
+}
+
+impl Drop for LocalDownloadTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn replace_local_file(temp: &Path, target: &Path) -> io::Result<()> {
+    std::fs::rename(temp, target)
+}
+
+#[cfg(windows)]
+fn replace_local_file(temp: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+
+    match std::fs::symlink_metadata(target) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return std::fs::rename(temp, target);
+        }
+        Err(error) => return Err(error),
+    }
+    let temp: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both paths are NUL-terminated UTF-16 buffers alive for this call.
+    let replaced = unsafe {
+        ReplaceFileW(
+            target.as_ptr(),
+            temp.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if replaced == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn replace_local_file(temp: &Path, target: &Path) -> io::Result<()> {
+    std::fs::rename(temp, target)
 }
 
 /// One regular file inside a folder upload.
@@ -323,7 +413,7 @@ impl Drop for ActiveTransfer<'_> {
 mod tests {
     use super::{
         ensure_local_directory, plan_local_upload, safe_local_child, validate_local_file_target,
-        Transfers,
+        LocalDownloadTemp, Transfers,
     };
     use std::path::{Path, PathBuf};
 
@@ -377,6 +467,41 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn staged_download_preserves_existing_file_until_commit() {
+        let dir = temp_dir("staged-download");
+        let target = dir.join("existing.txt");
+        std::fs::write(&target, b"original").unwrap();
+
+        let (staged, mut file) = LocalDownloadTemp::create(&target).unwrap();
+        use std::io::Write;
+        file.write_all(b"replacement").unwrap();
+        file.flush().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        drop(file);
+
+        staged.commit(&target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dropping_staged_download_preserves_existing_file() {
+        let dir = temp_dir("staged-download-cancel");
+        let target = dir.join("existing.txt");
+        std::fs::write(&target, b"original").unwrap();
+        let (staged, mut file) = LocalDownloadTemp::create(&target).unwrap();
+        use std::io::Write;
+        file.write_all(b"partial").unwrap();
+        drop(file);
+        let temporary = staged.path.clone();
+        drop(staged);
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert!(!temporary.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
 
     #[test]
     fn upload_plan_mirrors_the_local_tree_onto_the_remote_root() {

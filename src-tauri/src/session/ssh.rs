@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,14 +19,15 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use russh_sftp::protocol::{OpenFlags, StatusCode};
 use tauri::AppHandle;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, mpsc::UnboundedReceiver};
+use tokio::task::JoinSet;
 
 use super::auth::{AuthPrompter, Challenge};
 use super::recording::Recorder;
 use super::transfer::{
     ensure_local_directory, plan_local_upload, safe_local_child, validate_local_file_target,
-    CancelFlag, ProgressReporter,
+    CancelFlag, LocalDownloadTemp, ProgressReporter,
 };
 use super::{
     emit_state, join_remote, locale, sort_entries, OutputPump, SessionCommand, SftpRequest,
@@ -211,6 +212,7 @@ enum HandshakeError {
         line: usize,
         key: PublicKey,
     },
+    KnownHosts(String),
 }
 
 impl From<russh::Error> for HandshakeError {
@@ -226,19 +228,21 @@ impl client::Handler for Client {
         &mut self,
         server_public_key: &PublicKey,
     ) -> std::result::Result<bool, Self::Error> {
-        match self.known_hosts.clone().or_else(known_hosts_file) {
-            Some(path) => {
-                verify_host_key(&self.host, self.port, server_public_key, &path).map(|()| true)
-            }
-            // Without a home directory there is nothing to check against or
-            // to record into.
-            None => Ok(true),
-        }
+        let Some(path) = self.known_hosts.clone().or_else(known_hosts_file) else {
+            return Err(HandshakeError::KnownHosts(
+                "cannot locate ~/.ssh/known_hosts: no home directory".to_string(),
+            ));
+        };
+        verify_host_key(&self.host, self.port, server_public_key, &path).map(|()| true)
     }
 }
 
 fn known_hosts_file() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts"))
+}
+
+fn known_hosts_error(path: &Path, error: impl std::fmt::Display) -> HandshakeError {
+    HandshakeError::KnownHosts(format!("{}: {error}", path.display()))
 }
 
 /// Apply the accept-new policy against the entries in `known_hosts`.
@@ -248,6 +252,21 @@ fn verify_host_key(
     key: &PublicKey,
     known_hosts: &Path,
 ) -> std::result::Result<(), HandshakeError> {
+    // russh treats every File::open error as an empty file. Check first so a
+    // permission error or a directory cannot silently become trust-on-first-use.
+    match std::fs::File::open(known_hosts) {
+        Ok(file) => {
+            let metadata = file
+                .metadata()
+                .map_err(|error| known_hosts_error(known_hosts, error))?;
+            if !metadata.is_file() {
+                return Err(known_hosts_error(known_hosts, "not a regular file"));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(known_hosts_error(known_hosts, error)),
+    }
+
     match check_known_hosts_path(host, port, key, known_hosts) {
         Ok(true) => Ok(()),
         Err(russh::keys::Error::KeyChanged { line }) => Err(HandshakeError::HostKeyChanged {
@@ -255,10 +274,10 @@ fn verify_host_key(
             line: known_hosts_line_number(known_hosts, line),
             key: key.clone(),
         }),
-        // An unknown host, or a known_hosts file that is missing or cannot be
-        // parsed: learn and continue.
-        Ok(false) | Err(_) => {
-            let _ = learn_known_hosts_path(host, port, key, known_hosts);
+        Err(error) => Err(known_hosts_error(known_hosts, error)),
+        Ok(false) => {
+            learn_known_hosts_path(host, port, key, known_hosts)
+                .map_err(|error| known_hosts_error(known_hosts, error))?;
             Ok(())
         }
     }
@@ -548,6 +567,11 @@ async fn connect_hop(
                 line,
                 &key,
             )?));
+        }
+        Err(HandshakeError::KnownHosts(reason)) => {
+            return Err(AppError::new(format!(
+                "cannot verify host key for {host}:{port}: {reason}"
+            )));
         }
         Err(HandshakeError::Ssh(e)) => {
             let reason = handshake_failure(&e);
@@ -1306,11 +1330,12 @@ async fn ensure_sftp(
         channel.into_stream(),
         SftpConfig {
             max_packet_len: SFTP_MAX_PACKET_LEN,
+            max_concurrent_writes: SFTP_MAX_CONCURRENT_WRITES_PER_HANDLE,
             ..SftpConfig::default()
         },
     )
-        .await
-        .map_err(|e| AppError::new(format!("the server refused the sftp subsystem: {e}")))?;
+    .await
+    .map_err(|e| AppError::new(format!("the server refused the sftp subsystem: {e}")))?;
     let session = Arc::new(session);
     *slot = Some(session.clone());
     Ok(session)
@@ -1546,18 +1571,35 @@ async fn copy_remote_file<F>(
 where
     F: FnMut(u64),
 {
-    let mut source = sftp.open(remote).await?;
-    let mut target = tokio::fs::File::create(local).await?;
-    let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk).await;
-    let transferred = match copied {
-        Ok(transferred) => transferred,
-        Err(error) => {
-            // A cancelled copy leaves nothing behind: the truncated file
-            // would pass for the real one.
-            if cancel.is_cancelled() {
-                let _ = source.close().await;
-                drop(target);
-                let _ = tokio::fs::remove_file(local).await;
+    let source = sftp.open(remote).await?;
+    let size = sftp
+        .metadata(remote)
+        .await
+        .ok()
+        .and_then(|metadata| metadata.size);
+    let chunk_count = size.map(|size| {
+        size / TRANSFER_CHUNK_SIZE as u64 + u64::from(size % TRANSFER_CHUNK_SIZE as u64 != 0)
+    });
+    let worker_count = chunk_count
+        .map(|count| count.max(1).min(SFTP_TRANSFER_MAX_WORKERS as u64) as usize)
+        .unwrap_or(1);
+    let mut sources = Vec::with_capacity(worker_count.max(1));
+    sources.push(source);
+    for _ in 1..worker_count {
+        sources.push(sftp.open(remote).await?);
+    }
+    let (staged, file) = LocalDownloadTemp::create(local)?;
+    let mut target = tokio::fs::File::from_std(file);
+    let copied = if let Some(size) = size {
+        copy_sftp_pipelined(sources, size, &mut target, cancel, on_chunk).await
+    } else {
+        let mut source = sources.pop().expect("the original SFTP handle is present");
+        let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk).await;
+        let close_result = source.close().await;
+        match copied {
+            Ok(transferred) => {
+                close_result?;
+                Ok(transferred)
             }
             return Err(error.into());
         }
@@ -1565,6 +1607,225 @@ where
     target.flush().await?;
     source.close().await?;
     Ok(transferred)
+}
+
+struct SftpReadJob {
+    sequence: u64,
+    offset: u64,
+    length: usize,
+    buffer: Vec<u8>,
+}
+
+struct SftpReadCompletion {
+    worker: usize,
+    sequence: u64,
+    length: usize,
+    data: std::io::Result<Vec<u8>>,
+}
+struct SftpConcurrencyTuner {
+    active_workers: usize,
+    max_workers: usize,
+    sample_started: Instant,
+    sample_bytes: u64,
+    sample_chunks: usize,
+    best_bytes_per_second: Option<u128>,
+}
+
+impl SftpConcurrencyTuner {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            active_workers: max_workers.min(SFTP_TRANSFER_INITIAL_WORKERS),
+            max_workers,
+            sample_started: Instant::now(),
+            sample_bytes: 0,
+            sample_chunks: 0,
+            best_bytes_per_second: None,
+        }
+    }
+
+    fn active_workers(&self) -> usize {
+        self.active_workers
+    }
+
+    fn observe_chunk(&mut self, bytes: u64) {
+        if self.active_workers == self.max_workers {
+            return;
+        }
+
+        self.sample_bytes = self.sample_bytes.saturating_add(bytes);
+        self.sample_chunks += 1;
+        let elapsed = self.sample_started.elapsed();
+        if self.sample_chunks < SFTP_TUNING_SAMPLE_CHUNKS || elapsed < SFTP_TUNING_MIN_INTERVAL {
+            return;
+        }
+
+        self.record_sample(self.sample_bytes, elapsed);
+        self.sample_started = Instant::now();
+        self.sample_bytes = 0;
+        self.sample_chunks = 0;
+    }
+
+    fn record_sample(&mut self, bytes: u64, elapsed: Duration) {
+        let bytes_per_second = (u128::from(bytes) * 1_000_000_000) / elapsed.as_nanos().max(1);
+        let should_grow = match self.best_bytes_per_second {
+            None => true,
+            Some(best) => bytes_per_second * 100 > best * 105,
+        };
+        if should_grow {
+            self.best_bytes_per_second = Some(bytes_per_second);
+            let remaining = self.max_workers - self.active_workers;
+            if remaining > 0 {
+                self.active_workers += if remaining >= 4 { 4 } else { 1 };
+            }
+        }
+    }
+}
+
+async fn copy_sftp_pipelined<F>(
+    sources: Vec<russh_sftp::client::fs::File>,
+    size: u64,
+    target: &mut tokio::fs::File,
+    cancel: &CancelFlag,
+    mut on_chunk: F,
+) -> Result<u64>
+where
+    F: FnMut(u64),
+{
+    let chunk_size = TRANSFER_CHUNK_SIZE as u64;
+    let chunk_count = size / chunk_size + u64::from(size % chunk_size != 0);
+    if chunk_count == 0 {
+        for source in sources {
+            source.close().await?;
+        }
+        return Ok(0);
+    }
+
+    let worker_count = sources.len();
+    let (completion_tx, mut completion_rx) = mpsc::channel(worker_count);
+    let mut job_senders = Vec::with_capacity(worker_count);
+    let mut workers = JoinSet::new();
+    let mut buffers = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        buffers.push(vec![0; chunk_size as usize]);
+    }
+    for (worker, mut source) in sources.into_iter().enumerate() {
+        let (job_tx, mut job_rx) = mpsc::channel::<SftpReadJob>(1);
+        let completion_tx = completion_tx.clone();
+        workers.spawn(async move {
+            while let Some(job) = job_rx.recv().await {
+                let SftpReadJob {
+                    sequence,
+                    offset,
+                    length,
+                    mut buffer,
+                } = job;
+                let result: std::io::Result<Vec<u8>> = async {
+                    source.seek(std::io::SeekFrom::Start(offset)).await?;
+                    source.read_exact(&mut buffer[..length]).await?;
+                    Ok(buffer)
+                }
+                .await;
+                let failed = result.is_err();
+                if completion_tx
+                    .send(SftpReadCompletion {
+                        worker,
+                        sequence,
+                        length,
+                        data: result,
+                    })
+                    .await
+                    .is_err()
+                    || failed
+                {
+                    break;
+                }
+            }
+            source.close().await
+        });
+        job_senders.push(job_tx);
+    }
+    drop(completion_tx);
+
+    let result = async {
+        let mut tuner = SftpConcurrencyTuner::new(worker_count);
+        let mut busy = vec![false; worker_count];
+        let mut next_sequence = 0_u64;
+        let mut next_to_write = 0_u64;
+        let mut transferred = 0_u64;
+        let mut pending = BTreeMap::<u64, (Vec<u8>, usize)>::new();
+
+        while next_to_write < chunk_count {
+            cancel.check_io()?;
+            while let Some((data, length)) = pending.remove(&next_to_write) {
+                target.write_all(&data[..length]).await?;
+                transferred += length as u64;
+                on_chunk(transferred);
+                next_to_write += 1;
+                buffers.push(data);
+            }
+            if next_to_write == chunk_count {
+                break;
+            }
+
+            let active_workers = tuner.active_workers();
+            while next_sequence < chunk_count
+                && next_sequence < next_to_write + active_workers as u64
+                && !buffers.is_empty()
+            {
+                let Some(worker) = busy[..active_workers].iter().position(|is_busy| !is_busy)
+                else {
+                    break;
+                };
+                let offset = next_sequence * chunk_size;
+                let length = (size - offset).min(chunk_size) as usize;
+                let buffer = buffers.pop().expect("a read buffer is available");
+                job_senders[worker]
+                    .send(SftpReadJob {
+                        sequence: next_sequence,
+                        offset,
+                        length,
+                        buffer,
+                    })
+                    .await
+                    .map_err(|_| AppError::new("SFTP read worker stopped"))?;
+                busy[worker] = true;
+                next_sequence += 1;
+            }
+
+            let completion = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    cancel.check_io()?;
+                    continue;
+                }
+                completion = completion_rx.recv() => {
+                    completion.ok_or_else(|| AppError::new("SFTP read workers stopped"))?
+                }
+            };
+            busy[completion.worker] = false;
+            let length = completion.length;
+            let data = completion.data?;
+            tuner.observe_chunk(length as u64);
+            pending.insert(completion.sequence, (data, length));
+        }
+
+        Ok(transferred)
+    }
+    .await;
+    drop(job_senders);
+    let mut worker_error = None;
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Err(error) if worker_error.is_none() => {
+                worker_error = Some(AppError::new(format!("SFTP read worker failed: {error}")));
+            }
+            Ok(Err(error)) if worker_error.is_none() => worker_error = Some(error.into()),
+            _ => {}
+        }
+    }
+    if let Some(error) = worker_error {
+        return Err(error);
+    }
+    result
 }
 
 async fn upload_file(
@@ -1647,6 +1908,138 @@ async fn ensure_remote_directory(sftp: &SftpSession, path: &str) -> Result<()> {
     }
 }
 
+struct SftpWriteJob {
+    offset: u64,
+    length: usize,
+}
+
+struct SftpWriteCompletion {
+    worker: usize,
+    bytes: std::io::Result<u64>,
+}
+
+async fn copy_sftp_upload_pipelined<F>(
+    sources: Vec<tokio::fs::File>,
+    targets: Vec<russh_sftp::client::fs::File>,
+    size: u64,
+    cancel: &CancelFlag,
+    mut on_chunk: F,
+) -> Result<u64>
+where
+    F: FnMut(u64),
+{
+    let chunk_size = TRANSFER_CHUNK_SIZE as u64;
+    let chunk_count = size / chunk_size + u64::from(size % chunk_size != 0);
+    if chunk_count == 0 {
+        for mut target in targets {
+            target.shutdown().await?;
+        }
+        return Ok(0);
+    }
+
+    let worker_count = targets.len();
+    debug_assert_eq!(sources.len(), worker_count);
+    let (completion_tx, mut completion_rx) = mpsc::channel(worker_count);
+    let mut job_senders = Vec::with_capacity(worker_count);
+    let mut workers = JoinSet::new();
+    for (worker, (mut source, mut target)) in sources.into_iter().zip(targets).enumerate() {
+        let (job_tx, mut job_rx) = mpsc::channel::<SftpWriteJob>(1);
+        let completion_tx = completion_tx.clone();
+        workers.spawn(async move {
+            let mut data = vec![0; TRANSFER_CHUNK_SIZE];
+            while let Some(job) = job_rx.recv().await {
+                let result: std::io::Result<u64> = async {
+                    source.seek(std::io::SeekFrom::Start(job.offset)).await?;
+                    source.read_exact(&mut data[..job.length]).await?;
+                    target.seek(std::io::SeekFrom::Start(job.offset)).await?;
+                    target.write_all(&data[..job.length]).await?;
+                    Ok(job.length as u64)
+                }
+                .await;
+                let failed = result.is_err();
+                if completion_tx
+                    .send(SftpWriteCompletion {
+                        worker,
+                        bytes: result,
+                    })
+                    .await
+                    .is_err()
+                    || failed
+                {
+                    break;
+                }
+            }
+            target.shutdown().await
+        });
+        job_senders.push(job_tx);
+    }
+    drop(completion_tx);
+
+    let result = async {
+        let mut tuner = SftpConcurrencyTuner::new(worker_count);
+        let mut busy = vec![false; worker_count];
+        let mut next_sequence = 0_u64;
+        let mut in_flight = 0_usize;
+        let mut completed_chunks = 0_u64;
+        let mut transferred = 0_u64;
+
+        while completed_chunks < chunk_count {
+            cancel.check_io()?;
+            let active_workers = tuner.active_workers();
+            while next_sequence < chunk_count && in_flight < active_workers {
+                let Some(worker) = busy[..active_workers].iter().position(|is_busy| !is_busy)
+                else {
+                    break;
+                };
+                let offset = next_sequence * chunk_size;
+                let length = (size - offset).min(chunk_size) as usize;
+                job_senders[worker]
+                    .send(SftpWriteJob { offset, length })
+                    .await
+                    .map_err(|_| AppError::new("SFTP write worker stopped"))?;
+                busy[worker] = true;
+                in_flight += 1;
+                next_sequence += 1;
+            }
+
+            let completion = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    cancel.check_io()?;
+                    continue;
+                }
+                completion = completion_rx.recv() => {
+                    completion.ok_or_else(|| AppError::new("SFTP write workers stopped"))?
+                }
+            };
+            busy[completion.worker] = false;
+            in_flight -= 1;
+            let bytes = completion.bytes?;
+            completed_chunks += 1;
+            transferred += bytes;
+            tuner.observe_chunk(bytes);
+            on_chunk(transferred);
+        }
+
+        Ok(transferred)
+    }
+    .await;
+    drop(job_senders);
+    let mut worker_error = None;
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Err(error) if worker_error.is_none() => {
+                worker_error = Some(AppError::new(format!("SFTP write worker failed: {error}")));
+            }
+            Ok(Err(error)) if worker_error.is_none() => worker_error = Some(error.into()),
+            _ => {}
+        }
+    }
+    if let Some(error) = worker_error {
+        return Err(error);
+    }
+    result
+}
+
 async fn copy_local_file<F>(
     sftp: &SftpSession,
     local: &Path,
@@ -1657,22 +2050,52 @@ async fn copy_local_file<F>(
 where
     F: FnMut(u64),
 {
-    let mut source = tokio::fs::File::open(local).await?;
-    let mut target = sftp.create(remote).await?;
-    let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk).await;
+    let size = tokio::fs::metadata(local).await?.len();
+    let chunk_size = TRANSFER_CHUNK_SIZE as u64;
+    let chunk_count = size / chunk_size + u64::from(size % chunk_size != 0);
+    let worker_count = chunk_count.max(1).min(SFTP_TRANSFER_MAX_WORKERS as u64) as usize;
+    let mut sources = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        sources.push(tokio::fs::File::open(local).await?);
+    }
+
+    let temporary = format!("{remote}.edgeterm-upload-{}", uuid::Uuid::new_v4());
+    let mut targets = Vec::with_capacity(worker_count);
+    targets.push(
+        sftp.open_with_flags(
+            temporary.clone(),
+            OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
+        )
+        .await?,
+    );
+    for _ in 1..worker_count {
+        match sftp
+            .open_with_flags(temporary.clone(), OpenFlags::WRITE)
+            .await
+        {
+            Ok(target) => targets.push(target),
+            Err(error) => {
+                for mut target in targets {
+                    let _ = target.shutdown().await;
+                }
+                let _ = sftp.remove_file(temporary).await;
+                return Err(error.into());
+            }
+        }
+    }
+
+    let copied = copy_sftp_upload_pipelined(sources, targets, size, cancel, on_chunk).await;
     let transferred = match copied {
         Ok(transferred) => transferred,
         Err(error) => {
-            // A cancelled upload takes its half-written file off the server
-            // too, once the handle is closed.
-            if cancel.is_cancelled() {
-                let _ = target.shutdown().await;
-                let _ = sftp.remove_file(remote).await;
-            }
-            return Err(error.into());
+            let _ = sftp.remove_file(temporary).await;
+            return Err(error);
         }
     };
-    target.shutdown().await?;
+    if let Err(error) = sftp.rename(temporary.clone(), remote.to_string()).await {
+        let _ = sftp.remove_file(temporary).await;
+        return Err(error.into());
+    }
     Ok(transferred)
 }
 
@@ -1731,10 +2154,11 @@ mod tests {
 
     use super::{
         auth_failure, authenticate, client_config, connect, connect_sftp, copy_in_chunks,
-        ensure_sftp, handshake_failure, open_shell, replace_host_key, run_sftp, saved_answer,
-        verify_host_key, AuthPrompter, CancelFlag, Client, ConnectOutcome, Handle, HandshakeError,
-        Hops, Prompt, SessionTransport, SftpConnectOutcome, SftpRequest, SftpResponse,
-        LEGACY_CIPHERS, LEGACY_KEX, LEGACY_MACS, SAVED_PASSWORD_REJECTED, TRANSFER_CHUNK_SIZE,
+        ensure_sftp, handshake_failure, open_shell, replace_host_key,
+        run_sftp, saved_answer, validate_local_file_target, verify_host_key, AuthPrompter,
+        CancelFlag, Client, ConnectOutcome, Handle, HandshakeError, Hops, Prompt,
+        SessionTransport, SftpConnectOutcome, SftpRequest, SftpResponse, LEGACY_CIPHERS,
+        LEGACY_KEX, LEGACY_MACS, SAVED_PASSWORD_REJECTED, TRANSFER_CHUNK_SIZE,
     };
     use crate::model::{AuthKind, AuthPromptField, SessionKind, SessionProfile};
     use crate::session::auth::CannedAnswers;
@@ -2040,6 +2464,87 @@ mod tests {
             file.entries(),
             [format!("{HOST} {ECDSA_A}"), format!("{HOST} {ED25519_A}")]
         );
+    }
+
+    #[test]
+    fn unusable_known_hosts_is_refused() {
+        let file = KnownHosts::new();
+        std::fs::create_dir(file.path()).expect("make known_hosts a directory");
+
+        let error = verify_host_key(HOST, 22, &key(ED25519_A), file.path())
+            .expect_err("an unusable known_hosts path must not trust the host");
+        assert!(matches!(error, HandshakeError::KnownHosts(_)));
+    }
+
+    #[test]
+    fn malformed_known_hosts_entry_is_refused() {
+        let file = KnownHosts::new();
+        let original = format!("{HOST} ssh-ed25519 not-a-public-key\n");
+        file.write(&original);
+
+        let error = verify_host_key(HOST, 22, &key(ED25519_A), file.path())
+            .expect_err("a malformed matching entry must not trust the host");
+        assert!(matches!(error, HandshakeError::KnownHosts(_)));
+        assert_eq!(file.read(), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unknown_host_is_refused_when_known_hosts_cannot_be_updated() {
+        let file = KnownHosts::new();
+        file.write("");
+        let mut permissions = std::fs::metadata(file.path()).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(file.path(), permissions).unwrap();
+
+        let result = verify_host_key(HOST, 22, &key(ED25519_A), file.path());
+
+        let mut permissions = std::fs::metadata(file.path()).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(file.path(), permissions).unwrap();
+        let error = result.expect_err("an unrecorded host must not be trusted");
+        assert!(matches!(error, HandshakeError::KnownHosts(_)));
+    }
+
+    #[test]
+    fn single_file_download_refuses_a_directory_target() {
+        let dir =
+            std::env::temp_dir().join(format!("edgeterm-sftp-directory-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let error = validate_local_file_target(&dir)
+            .expect_err("a download must not replace a directory");
+
+        assert!(error
+            .to_string()
+            .contains("local path is not a regular file"));
+        assert!(dir.is_dir());
+
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_file_download_refuses_a_symlink_target() {
+        let dir =
+            std::env::temp_dir().join(format!("edgeterm-sftp-target-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("target.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&target, b"keep this file").expect("write target");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let error = validate_local_file_target(&link)
+            .expect_err("a download must not follow a local symlink");
+        assert!(error
+            .to_string()
+            .contains("refusing to replace local symlink"));
+        assert_eq!(
+            std::fs::read(&target).expect("read target"),
+            b"keep this file"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
     }
 
     #[test]
@@ -3131,5 +3636,34 @@ mod tests {
             None,
             "the saved password is offered once; a second refusal is the user's to answer"
         );
+    }
+}
+
+#[cfg(test)]
+mod sftp_concurrency_tests {
+    use super::SftpConcurrencyTuner;
+    use std::time::Duration;
+
+    #[test]
+    fn starts_with_eight_and_grows_when_throughput_improves_without_shrinking() {
+        let mut tuner = SftpConcurrencyTuner::new(16);
+        assert_eq!(tuner.active_workers(), 8);
+
+        tuner.record_sample(1_000_000, Duration::from_secs(1));
+        assert_eq!(tuner.active_workers(), 12);
+        tuner.record_sample(1_050_000, Duration::from_secs(1));
+        assert_eq!(tuner.active_workers(), 12);
+        tuner.record_sample(1_100_000, Duration::from_secs(1));
+        assert_eq!(tuner.active_workers(), 16);
+        tuner.record_sample(900_000, Duration::from_secs(1));
+        assert_eq!(tuner.active_workers(), 16);
+    }
+
+    #[test]
+    fn concurrency_never_exceeds_the_number_of_chunks() {
+        let mut tuner = SftpConcurrencyTuner::new(5);
+        assert_eq!(tuner.active_workers(), 5);
+        tuner.record_sample(1_000_000, Duration::from_secs(1));
+        assert_eq!(tuner.active_workers(), 5);
     }
 }
