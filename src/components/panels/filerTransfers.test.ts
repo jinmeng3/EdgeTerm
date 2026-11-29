@@ -73,7 +73,7 @@ describe("Filer transfers by session", () => {
       observe() {}
       disconnect() {}
     });
-    useStore.setState({ ...initialState }, true);
+    useStore.setState({ ...initialState, language: "en" }, true);
     filerActivity("").clear();
     for (const id of ["A", "B"]) {
       useStore.getState().addTab({
@@ -183,7 +183,7 @@ describe("Filer transfers by session", () => {
       panes: [{ id: initialState.activePaneId, activeTabId: null }],
     }));
     expect(progressbar()).toBeNull();
-    expect(container.querySelector(".panel-badge")?.textContent).toBe("local");
+    expect(container.querySelector(".panel-badge")?.textContent).toBe("Local");
     expect(api.cancelTransfer).toHaveBeenCalledExactlyOnceWith(requests[0].id);
     act(() => requests[0].progress({ transferred: 90, total: 100 }));
     await act(async () => requests[0].reject(new Error("session closed")));

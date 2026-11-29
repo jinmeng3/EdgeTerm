@@ -7,7 +7,7 @@ vi.mock("./platform", () => ({
   IS_WINDOWS: false,
 }));
 
-import { useStore } from "./store";
+import { loadTheme, useStore } from "./store";
 
 const initialState = useStore.getState();
 
@@ -58,6 +58,21 @@ describe("cursor settings", () => {
     expect(useStore.getState().cursorStyle).toBe("underline");
     expect(useStore.getState().cursorBlink).toBe(false);
   });
+});
+
+describe("theme settings", () => {
+  it.each(["toString", "__proto__", "constructor"])(
+    "rejects inherited theme names from storage and imports: %s",
+    (theme) => {
+      const fallback = loadTheme();
+      const current = useStore.getState().theme;
+      localStorage.setItem("edgeterm.theme", theme);
+      expect(loadTheme()).toBe(fallback);
+
+      useStore.getState().applySettings({ theme: theme as never });
+      expect(useStore.getState().theme).toBe(current);
+    },
+  );
 });
 
 describe("panel layout", () => {

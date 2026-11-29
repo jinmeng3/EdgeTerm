@@ -233,7 +233,7 @@ const loadSuggestionsEnabled = (): boolean => {
 // The parse* helpers validate a stored or imported value and return null for
 // anything unknown, so both localStorage and a data file get the same checks.
 const parseTheme = (value: unknown): ThemeMode | null =>
-  typeof value === "string" && value in THEME_LABELS
+  typeof value === "string" && Object.prototype.hasOwnProperty.call(THEME_LABELS, value)
     ? (value as ThemeMode)
     : null;
 

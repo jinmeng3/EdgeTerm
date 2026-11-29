@@ -62,7 +62,7 @@ describe("Filer sort controls", () => {
     vi.clearAllMocks();
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     HTMLElement.prototype.scrollIntoView = vi.fn();
-    useStore.setState({ ...initialState }, true);
+    useStore.setState({ ...initialState, language: "en" }, true);
     vi.mocked(api.localList).mockImplementation(async (path) => listing(path));
     vi.mocked(api.sftpList).mockImplementation(async (_id, path) => listing(path));
     container = document.createElement("div");
