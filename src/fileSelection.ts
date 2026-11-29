@@ -182,6 +182,7 @@ export function batchCollisions(
   present: readonly FileEntry[],
   destination: "local" | "remote",
   foldCase = false,
+  t: (text: string) => string = (text) => text,
 ): BatchCollisions {
   const key = (name: string) => (foldCase ? name.toLowerCase() : name);
   const byName = new Map(present.map((entry) => [key(entry.name), entry]));
@@ -189,7 +190,10 @@ export function batchCollisions(
   for (const item of items) {
     if (destination === "local" && !isPlainName(item.name)) {
       return {
-        blocked: `“${item.name}” is not a file name that can be saved here.`,
+        blocked: fillTemplate(
+          t("“{name}” is not a file name that can be saved here."),
+          { name: item.name },
+        ),
         existing: [],
       };
     }
@@ -197,13 +201,23 @@ export function batchCollisions(
     if (!taken) continue;
     if (destination === "local" && taken.isSymlink) {
       return {
-        blocked: `Refusing to replace local symlink “${taken.name}”.`,
+        blocked: fillTemplate(
+          t("Refusing to replace local symlink “{name}”."),
+          { name: taken.name },
+        ),
         existing: [],
       };
     }
     if (taken.isDir !== item.isDir) {
       return {
-        blocked: `A ${destination} ${taken.isDir ? "folder" : "file"} named “${taken.name}” already exists.`,
+        blocked: fillTemplate(
+          t("A {destination} {kind} named “{name}” already exists."),
+          {
+            destination: t(destination),
+            kind: t(taken.isDir ? "folder" : "file"),
+            name: taken.name,
+          },
+        ),
         existing: [],
       };
     }
@@ -222,27 +236,51 @@ const PROMPT_NAMES = 5;
 export function replacePrompt(
   existing: readonly FileEntry[],
   destination: "local" | "remote",
+  t: (text: string) => string = (text) => text,
 ): { message: string; okLabel: string } {
-  const okLabel = existing.every((item) => item.isDir) ? "Merge" : "Replace";
+  const okLabel = t(existing.every((item) => item.isDir) ? "Merge" : "Replace");
+  const destinationLabel = t(destination);
   if (existing.length === 1) {
     const [item] = existing;
     return {
-      message: item.isDir
-        ? `Merge into ${destination} folder “${item.name}”? Existing files with the same names will be replaced.`
-        : `Replace ${destination} file “${item.name}”?`,
+      message: fillTemplate(
+        t(
+          item.isDir
+            ? "Merge into {destination} folder “{name}”? Existing files with the same names will be replaced."
+            : "Replace {destination} file “{name}”?",
+        ),
+        { destination: destinationLabel, name: item.name },
+      ),
       okLabel,
     };
   }
   const names = existing.slice(0, PROMPT_NAMES).map((item) => `“${item.name}”`);
   if (existing.length > PROMPT_NAMES) {
-    names.push(`and ${existing.length - PROMPT_NAMES} more`);
+    names.push(
+      fillTemplate(t("and {count} more"), {
+        count: String(existing.length - PROMPT_NAMES),
+      }),
+    );
   }
   return {
-    message:
-      `${existing.length} items already exist in the ${destination} folder: ${names.join(", ")}.\n\n` +
-      "Files with the same names will be replaced and folders merged.",
+    message: fillTemplate(
+      t(
+        "{count} items already exist in the {destination} folder: {names}.\n\nFiles with the same names will be replaced and folders merged.",
+      ),
+      {
+        count: String(existing.length),
+        destination: destinationLabel,
+        names: names.join(", "),
+      },
+    ),
     okLabel,
   };
+}
+
+function fillTemplate(text: string, values: Record<string, string>): string {
+  return text.replace(/\{(\w+)\}/g, (placeholder, key: string) =>
+    values[key] ?? placeholder,
+  );
 }
 
 /** The footer name for item `index` of `count`: just the name when it is alone. */

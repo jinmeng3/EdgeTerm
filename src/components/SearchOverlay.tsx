@@ -29,6 +29,7 @@ import { getController } from "../terminalRegistry";
 import { useTmux } from "../useTmux";
 import { isFileSession } from "../types";
 import { Icon, type IconName } from "./icons";
+import { useT } from "../i18n";
 
 interface Props {
   onClose: () => void;
@@ -135,6 +136,7 @@ const formatResults = ({ resultIndex, resultCount }: SearchResults) => {
  */
 export const SearchOverlay = forwardRef<SearchOverlayHandle, Props>(
   function SearchOverlay({ onClose }, ref) {
+    const t = useT();
     const tab = useActiveTab();
     const tabId = useStore((s) => s.activeId);
     const { session: tmux, snapshot } = useTmux(tabId);
@@ -328,8 +330,8 @@ export const SearchOverlay = forwardRef<SearchOverlayHandle, Props>(
           // the query (or the terminal).
           onMouseDown={(event) => event.preventDefault()}
           onClick={() => toggle(id)}
-          title={`${label} (${chordLabel(chord)})`}
-          aria-label={label}
+          title={`${t(label)} (${chordLabel(chord)})`}
+          aria-label={t(label)}
           aria-pressed={on}
         >
           <Icon name={icon} />
@@ -340,7 +342,7 @@ export const SearchOverlay = forwardRef<SearchOverlayHandle, Props>(
     const status =
       notice ??
       (error
-        ? "Invalid regex"
+        ? t("Invalid regex")
         : query && results
           ? formatResults(results)
           : "");
@@ -356,7 +358,7 @@ export const SearchOverlay = forwardRef<SearchOverlayHandle, Props>(
           <input
             ref={inputRef}
             value={query}
-            placeholder="Find in buffer"
+            placeholder={t("Find in buffer")}
             autoCapitalize="none"
             autoCorrect="off"
             spellCheck={false}
@@ -380,21 +382,21 @@ export const SearchOverlay = forwardRef<SearchOverlayHandle, Props>(
           }`}
           aria-live="polite"
         >
-          {status}
+          {t(status)}
         </span>
         <button
           className="panel-action"
           onClick={() => runSearch(false)}
-          title={`Previous Match (${SHIFT_ENTER_LABEL})`}
-          aria-label="Previous match"
+          title={`${t("Previous match")} (${SHIFT_ENTER_LABEL})`}
+          aria-label={t("Previous match")}
         >
           <Icon name="arrow-up" />
         </button>
         <button
           className="panel-action"
           onClick={() => runSearch(true)}
-          title={`Next Match (${ENTER_LABEL})`}
-          aria-label="Next match"
+          title={`${t("Next match")} (${ENTER_LABEL})`}
+          aria-label={t("Next match")}
         >
           <Icon name="arrow-down" />
         </button>
@@ -402,8 +404,8 @@ export const SearchOverlay = forwardRef<SearchOverlayHandle, Props>(
         <button
           className="panel-action"
           onClick={close}
-          title="Close (Esc)"
-          aria-label="Close search"
+          title={t("Close (Esc)")}
+          aria-label={t("Close search")}
         >
           <Icon name="close" />
         </button>

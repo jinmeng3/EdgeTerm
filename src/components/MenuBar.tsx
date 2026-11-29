@@ -48,6 +48,7 @@ import { getController } from "../terminalRegistry";
 import { THEME_LABELS, type ThemeMode } from "../types";
 import { MenuCheck, menuRole, type MenuMark } from "./ContextMenu";
 import { Icon } from "./icons";
+import { useT } from "../i18n";
 import { submenuKey, useSubmenuHover } from "./submenuHover";
 
 const TUTORIAL_URL = "https://miskin-lee.github.io/EdgeTerm/tutorial.html";
@@ -164,6 +165,7 @@ const RESTORE_ICON = (
 const CLOSE_ICON = <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" />;
 
 function WindowControls({ maximized }: { maximized: boolean }) {
+  const t = useT();
   // Minimize / maximize go through `windowControl` rather than
   // `win.minimize()` / `win.toggleMaximize()`: on Windows the tao path behind
   // those refreshes the frame right after `ShowWindow`, which kills the DWM
@@ -195,8 +197,8 @@ function WindowControls({ maximized }: { maximized: boolean }) {
         <button
           key={control.label}
           className={`window-control${control.className ?? ""}`}
-          title={control.label}
-          aria-label={control.label}
+          title={t(control.label)}
+          aria-label={t(control.label)}
           tabIndex={-1}
           // Keep keyboard focus in the terminal.
           onMouseDown={(event) => event.preventDefault()}
@@ -247,6 +249,7 @@ interface Props {
 }
 
 export function MenuBar(props: Props) {
+  const t = useT();
   const [open, setOpen] = useState<string | null>(null);
   const barRef = useRef<HTMLDivElement>(null);
   // Stops the pending drag-threshold watch of the last drag-region press.
@@ -274,6 +277,8 @@ export function MenuBar(props: Props) {
   const gutterMode = useStore((s) => s.gutterMode);
   const setGutterMode = useStore((s) => s.setGutterMode);
   const theme = useStore((s) => s.theme);
+  const language = useStore((s) => s.language);
+  const setLanguage = useStore((s) => s.setLanguage);
   const setTheme = useStore((s) => s.setTheme);
   const suggestionsEnabled = useStore((s) => s.suggestionsEnabled);
   const setSuggestionsEnabled = useStore((s) => s.setSuggestionsEnabled);
@@ -346,7 +351,9 @@ export function MenuBar(props: Props) {
     ...PANEL_NAMES.flatMap((panel, index): (Entry | "separator")[] => [
       ...(index > 0 ? ["separator" as const] : []),
       ...DOCK_NAMES.map((dock): Entry => ({
-        label: `${PANEL_LABELS[panel]} on ${DOCK_LABELS[dock]}`,
+        label: t("{panel} on {dock}")
+          .replace("{panel}", t(PANEL_LABELS[panel]))
+          .replace("{dock}", t(DOCK_LABELS[dock])),
         checked: dockOf(panelDocks, panel) === dock,
         mark: "radio",
         action: () => movePanel(panel, dock),
@@ -604,6 +611,18 @@ export function MenuBar(props: Props) {
         },
         "separator",
         {
+          label: "Language",
+          children: ([
+            ["en", "English"],
+            ["zh-CN", "简体中文"],
+          ] as const).map(([value, label]) => ({
+            label,
+            checked: language === value,
+            mark: "radio" as const,
+            action: () => setLanguage(value),
+          })),
+        },
+        {
           label: "Theme",
           children: (Object.keys(THEME_LABELS) as ThemeMode[]).map(themeEntry),
         },
@@ -714,7 +733,7 @@ export function MenuBar(props: Props) {
             onMouseDown={() => setOpen(open === menu.title ? null : menu.title)}
             onMouseEnter={() => open && setOpen(menu.title)}
           >
-            {menu.title}
+            {t(menu.title)}
             {open === menu.title && (
               <MenuDropdown
                 entries={menu.entries}
@@ -739,8 +758,8 @@ export function MenuBar(props: Props) {
             className="panel-action"
             disabled={!activeId}
             onClick={withActive((id) => void splitSession(id, "right"))}
-            title={`Split Right${accel("splitRight") ? ` (${accel("splitRight")})` : ""}`}
-            aria-label="Split Right"
+            title={`${t("Split Right")}${accel("splitRight") ? ` (${accel("splitRight")})` : ""}`}
+            aria-label={t("Split Right")}
           >
             <Icon name="split-horizontal" />
           </button>
@@ -748,8 +767,8 @@ export function MenuBar(props: Props) {
             className="panel-action"
             disabled={!activeId}
             onClick={withActive((id) => void splitSession(id, "down"))}
-            title={`Split Down${accel("splitDown") ? ` (${accel("splitDown")})` : ""}`}
-            aria-label="Split Down"
+            title={`${t("Split Down")}${accel("splitDown") ? ` (${accel("splitDown")})` : ""}`}
+            aria-label={t("Split Down")}
           >
             <Icon name="split-vertical" />
           </button>
@@ -773,6 +792,7 @@ function MenuDropdown({
   onClose: () => void;
 }) {
   const submenu = useSubmenuHover();
+  const t = useT();
   // When a dropdown has checkable entries, every entry in it (submenu
   // parents included) renders the check column so labels share one left
   // edge. Dropdowns without any stay compact.
@@ -796,7 +816,7 @@ function MenuDropdown({
             >
               <div className="menu-entry" role="menuitem">
                 {showCheck && <MenuCheck />}
-                <span className="menu-entry-label">{entry.label}</span>
+                <span className="menu-entry-label">{t(entry.label)}</span>
                 <span className="menu-submenu-arrow" aria-hidden="true">
                   <Icon name="chevron-right" />
                 </span>
@@ -822,7 +842,7 @@ function MenuDropdown({
                       {showChildCheck && (
                         <MenuCheck checked={child.checked} mark={child.mark} />
                       )}
-                      <span className="menu-entry-label">{child.label}</span>
+                      <span className="menu-entry-label">{t(child.label)}</span>
                     </button>
                   ),
                 )}
@@ -847,7 +867,7 @@ function MenuDropdown({
             {showCheck && (
               <MenuCheck checked={entry.checked} mark={entry.mark} />
             )}
-            <span className="menu-entry-label">{entry.label}</span>
+            <span className="menu-entry-label">{t(entry.label)}</span>
             {entry.shortcut && (
               <span className="menu-shortcut">{entry.shortcut}</span>
             )}

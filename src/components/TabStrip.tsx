@@ -9,6 +9,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 
+import { useT } from "../i18n";
 import { duplicateSession, splitSession } from "../actions";
 import { tabTitle, useStore, type DropTarget, type Tab } from "../store";
 import { colorForSession } from "../types";
@@ -40,10 +41,12 @@ interface Props {
  * lasts as long as the user keeps it open, so only the assistant's own turns
  * are worth a running or a finished tab.
  */
-function activityLabel(tab: Tab): string | null {
+function activityLabel(tab: Tab, t: (text: string) => string): string | null {
   if (tab.commandActivity === "idle") return null;
-  const subject = tab.activityKind === "ai" ? "AI" : "command";
-  return `${subject} ${tab.commandActivity === "running" ? "running" : "finished"}`;
+  if (tab.activityKind === "ai") {
+    return t(tab.commandActivity === "running" ? "AI running" : "AI finished");
+  }
+  return t(tab.commandActivity === "running" ? "command running" : "command finished");
 }
 
 interface TabDrag {
@@ -140,6 +143,7 @@ const dropTargetAt = (
 };
 
 export function TabStrip({ paneId, onSaveSession }: Props) {
+  const t = useT();
   const allTabs = useStore((s) => s.tabs);
   // The strip is the pane's tabs in list order; see `placeTab` in the store.
   const tabs = useMemo(
@@ -233,7 +237,7 @@ export function TabStrip({ paneId, onSaveSession }: Props) {
   const listWasOpen = useRef(false);
   const listItems: MenuItem[] = tabs.map((tab) => ({
     label: `${tab.number}. ${tabTitle(tab)}${
-      activityLabel(tab) ? ` · ${activityLabel(tab)}` : ""
+      activityLabel(tab, t) ? ` · ${activityLabel(tab, t)}` : ""
     }`,
     checked: tab.info.id === shownId,
     mark: "radio" as const,
@@ -261,47 +265,47 @@ export function TabStrip({ paneId, onSaveSession }: Props) {
     const tab = tabs[index];
     return [
       {
-        label: "Save Session…",
+        label: t("Save Session…"),
         icon: "save",
         disabled: !tab || tab.state === "connecting",
         action: () => onSaveSession(id),
       },
       {
-        label: "Duplicate Session",
+        label: t("Duplicate Session"),
         icon: "copy",
         action: () => void duplicateSession(id),
       },
       "separator",
       {
-        label: "Close",
+        label: t("Close"),
         shortcut: closeKey,
         action: () => requestCloseTabs([id]),
       },
       {
-        label: "Close Others",
+        label: t("Close Others"),
         disabled: ids.length < 2,
         action: () => requestCloseTabs(ids.filter((other) => other !== id)),
       },
       {
-        label: "Close to the Left",
+        label: t("Close to the Left"),
         disabled: index <= 0,
         action: () => requestCloseTabs(ids.slice(0, index)),
       },
       {
-        label: "Close to the Right",
+        label: t("Close to the Right"),
         disabled: index >= ids.length - 1,
         action: () => requestCloseTabs(ids.slice(index + 1)),
       },
-      { label: "Close All", action: () => requestCloseTabs(ids) },
+      { label: t("Close All"), action: () => requestCloseTabs(ids) },
       "separator",
       {
-        label: "Split Right",
+        label: t("Split Right"),
         icon: "split-horizontal",
         shortcut: splitRightKey,
         action: () => void splitSession(id, "right"),
       },
       {
-        label: "Split Down",
+        label: t("Split Down"),
         icon: "split-vertical",
         shortcut: splitDownKey,
         action: () => void splitSession(id, "down"),
@@ -557,9 +561,9 @@ export function TabStrip({ paneId, onSaveSession }: Props) {
             onMouseDown={() => setActive(tab.info.id)}
             title={`${tab.info.protocol} · ${tab.info.address} · ${
               tab.commandActivity === "running"
-                ? activityLabel(tab)
+                ? activityLabel(tab, t)
                 : tab.commandActivity === "complete"
-                  ? `${activityLabel(tab)} — select to view`
+                  ? `${activityLabel(tab, t)} — ${t("select to view")}`
                   : (tab.message ?? tab.state)
             }`}
           >
@@ -577,8 +581,8 @@ export function TabStrip({ paneId, onSaveSession }: Props) {
                 event.stopPropagation();
                 requestCloseTabs([tab.info.id]);
               }}
-              title="Close session"
-              aria-label="Close session"
+              title={t("Close session")}
+              aria-label={t("Close session")}
             >
               <Icon name="close" />
             </button>
@@ -601,8 +605,8 @@ export function TabStrip({ paneId, onSaveSession }: Props) {
             disabled={!overflow.left}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => scrollByTab("left")}
-            title="Scroll Left"
-            aria-label="Scroll Left"
+            title={t("Scroll Left")}
+            aria-label={t("Scroll Left")}
           >
             <Icon name="chevron-left" />
           </button>
@@ -611,8 +615,8 @@ export function TabStrip({ paneId, onSaveSession }: Props) {
             disabled={!overflow.right}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => scrollByTab("right")}
-            title="Scroll Right"
-            aria-label="Scroll Right"
+            title={t("Scroll Right")}
+            aria-label={t("Scroll Right")}
           >
             <Icon name="chevron-right" />
           </button>
@@ -626,7 +630,8 @@ export function TabStrip({ paneId, onSaveSession }: Props) {
               const rect = event.currentTarget.getBoundingClientRect();
               setListMenu({ x: rect.right, y: rect.bottom + 2 });
             }}
-            title="All sessions"
+            title={t("All sessions")}
+            aria-label={t("All sessions")}
             aria-haspopup="menu"
             aria-expanded={listMenu !== null}
           >

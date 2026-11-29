@@ -16,7 +16,7 @@ use russh::{
     cipher, kex, mac, AlgorithmKind, Channel, ChannelMsg, MethodKind, MethodSet, Preferred,
 };
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::client::SftpSession;
+use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use russh_sftp::protocol::{OpenFlags, StatusCode};
 use tauri::AppHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -41,6 +41,8 @@ use crate::model::{
 const FLUSH_INTERVAL: Duration = Duration::from_millis(8);
 const TRANSFER_PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 const TRANSFER_CHUNK_SIZE: usize = 1024 * 1024;
+/// Larger SFTP packets reduce request round trips on high-latency links.
+const SFTP_MAX_PACKET_LEN: u32 = 1024 * 1024;
 /// How often an SFTP-only session, which has no channel to read from, checks
 /// that its transport is still alive so a dropped connection is reported.
 const SFTP_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
@@ -1300,7 +1302,13 @@ async fn ensure_sftp(
             "the server does not offer the sftp subsystem",
         ));
     }
-    let session = SftpSession::new(channel.into_stream())
+    let session = SftpSession::new_with_config(
+        channel.into_stream(),
+        SftpConfig {
+            max_packet_len: SFTP_MAX_PACKET_LEN,
+            ..SftpConfig::default()
+        },
+    )
         .await
         .map_err(|e| AppError::new(format!("the server refused the sftp subsystem: {e}")))?;
     let session = Arc::new(session);

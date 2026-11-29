@@ -1,3 +1,4 @@
+import { useT } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 
 interface Props {
@@ -20,6 +21,7 @@ export function GroupNameDialog({
   onSubmit,
   onCancel,
 }: Props) {
+  const t = useT();
   const inputRef = useRef<HTMLInputElement>(null);
   const [name, setName] = useState(initialName);
   const [error, setError] = useState<string | null>(null);
@@ -46,7 +48,7 @@ export function GroupNameDialog({
   const submit = async () => {
     const trimmed = name.trim();
     if (!trimmed) {
-      setError("Enter a group name.");
+      setError(t("Enter a group name."));
       inputRef.current?.focus();
       return;
     }
@@ -78,27 +80,26 @@ export function GroupNameDialog({
         </div>
         <div className="dialog-body confirm-dialog-body">
           <label className="session-field is-wide">
-            <span className="session-field-label">Name</span>
+            <span className="session-field-label">{t("Name")}</span>
             <input
               ref={inputRef}
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
               value={name}
-              placeholder="Group name"
+              placeholder={t("Group name")}
               onChange={(event) => setName(event.target.value)}
             />
           </label>
-          <span className="confirm-dialog-hint">In {location}</span>
+          <span className="confirm-dialog-hint">{t("In")} {location}</span>
           {error && <div className="dialog-error">{error}</div>}
         </div>
         <div className="dialog-footer confirm-dialog-footer">
           <span className="confirm-dialog-keys">
-            <kbd>Enter</kbd> {submitLabel.toLowerCase()} · <kbd>Esc</kbd>{" "}
-            cancel
+            <kbd>Enter</kbd> {t(submitLabel.toLowerCase())} · <kbd>Esc</kbd> {t("cancel")}
           </span>
           <button type="button" className="btn" onClick={onCancel}>
-            Cancel
+            {t("Cancel")}
           </button>
           <button type="submit" className="btn is-primary" disabled={busy}>
             {submitLabel}

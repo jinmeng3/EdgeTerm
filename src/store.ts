@@ -1,5 +1,7 @@
 import { create } from "zustand";
 
+import type { Language } from "./i18n";
+
 import * as api from "./api";
 import { getTmux } from "./tmuxRegistry";
 import { commandHistory } from "./history";
@@ -163,6 +165,7 @@ const PANEL_FONT_FAMILY_KEY = "edgeterm.panelFontFamily";
 const BUFFER_FONT_FAMILY_KEY = "edgeterm.bufferFontFamily";
 const TERMINAL_SCROLLBACK_KEY = "edgeterm.terminalScrollback";
 const GUTTER_MODE_KEY = "edgeterm.gutterMode";
+const LANGUAGE_KEY = "edgeterm.language";
 const PANELS_KEY = "edgeterm.panels";
 const PANEL_DOCKS_KEY = "edgeterm.panelDocks";
 const THEME_KEY = "edgeterm.theme";
@@ -282,6 +285,15 @@ const parsePanels = (
       typeof parsed.sessions === "boolean" ? parsed.sessions : base.sessions,
     sender: typeof parsed.sender === "boolean" ? parsed.sender : base.sender,
   };
+};
+
+const loadLanguage = (): Language => {
+  try {
+    const stored = localStorage.getItem(LANGUAGE_KEY);
+    return stored === "en" || stored === "zh-CN" ? stored : "zh-CN";
+  } catch {
+    return "zh-CN";
+  }
 };
 
 export const loadTheme = (): ThemeMode => {
@@ -502,6 +514,7 @@ export interface AppSettings {
   /** Which dock each panel sits in, and in what order; see panelDock.ts. */
   panelDocks: PanelDocks;
   gutterMode: GutterMode;
+  language: Language;
   theme: ThemeMode;
   panelFontSize: number;
   bufferFontSize: number;
@@ -544,6 +557,7 @@ interface AppStore {
   draggingTabId: string | null;
   dropTarget: DropTarget | null;
   gutterMode: GutterMode;
+  language: Language;
   theme: ThemeMode;
   panelFontSize: number;
   bufferFontSize: number;
@@ -708,6 +722,7 @@ interface AppStore {
   ) => void;
   resetPanelLayout: () => void;
   setGutterMode: (mode: GutterMode) => void;
+  setLanguage: (language: Language) => void;
   setTheme: (theme: ThemeMode) => void;
   setPanelFontSize: (size: number) => void;
   setBufferFontSize: (size: number) => void;
@@ -865,6 +880,7 @@ export const useStore = create<AppStore>((set, get) => ({
   tabs: [],
   activeId: null,
   gutterMode: loadGutterMode(),
+  language: loadLanguage(),
   theme: loadTheme(),
   panelFontSize: loadFontSize(PANEL_FONT_SIZE_KEY, PANEL_FONT_SIZE),
   bufferFontSize: loadFontSize(BUFFER_FONT_SIZE_KEY, BUFFER_FONT_SIZE),
@@ -1300,6 +1316,14 @@ export const useStore = create<AppStore>((set, get) => ({
       // The setting still applies for this run when storage is unavailable.
     }
   },
+  setLanguage(language) {
+    set({ language });
+    try {
+      localStorage.setItem(LANGUAGE_KEY, language);
+    } catch {
+      // The setting still applies for this run when storage is unavailable.
+    }
+  },
 
   setTheme(theme) {
     set({ theme });
@@ -1430,6 +1454,7 @@ export const useStore = create<AppStore>((set, get) => ({
       panelDocks: defaultPanelDocks(),
       gutterMode: "both",
       theme: "dark",
+      language: "zh-CN",
       panelFontSize: PANEL_FONT_SIZE.default,
       bufferFontSize: BUFFER_FONT_SIZE.default,
       panelFontFamily: "",
@@ -1460,6 +1485,7 @@ export const useStore = create<AppStore>((set, get) => ({
       localStorage.removeItem(COPY_ON_SELECT_KEY);
       localStorage.removeItem(PROGRAM_CLIPBOARD_KEY);
       localStorage.removeItem(RIGHT_CLICK_KEY);
+      localStorage.removeItem(LANGUAGE_KEY);
       localStorage.removeItem(SHORTCUTS_KEY);
     } catch {
       // The defaults still apply for this run when storage is unavailable.
@@ -1477,6 +1503,7 @@ export const useStore = create<AppStore>((set, get) => ({
       },
       gutterMode: state.gutterMode,
       theme: state.theme,
+      language: state.language,
       panelFontSize: state.panelFontSize,
       bufferFontSize: state.bufferFontSize,
       panelFontFamily: state.panelFontFamily,
@@ -1499,6 +1526,9 @@ export const useStore = create<AppStore>((set, get) => ({
     const state = get();
     // Each setter validates and persists the way the menus do, so a partial
     // or hand-edited file can only ever change the fields it names.
+    if (values.language === "en" || values.language === "zh-CN") {
+      state.setLanguage(values.language);
+    }
     const theme = parseTheme(values.theme);
     if (theme) state.setTheme(theme);
     const gutterMode = parseGutterMode(values.gutterMode);

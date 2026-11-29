@@ -8,6 +8,7 @@ import {
 
 import { Icon, type IconName } from "./icons";
 import { submenuKey, useSubmenuHover } from "./submenuHover";
+import { useT } from "../i18n";
 
 /**
  * Which control a checkable entry draws in the leading column: a box for an
@@ -152,6 +153,7 @@ export function ContextMenu({
     flipped: boolean;
   }>({ left: x, top: y, flipped: false });
   const submenu = useSubmenuHover();
+  const t = useT();
 
   useLayoutEffect(() => {
     const element = ref.current;
@@ -208,7 +210,7 @@ export function ContextMenu({
             className="menu-heading"
             role="presentation"
           >
-            {item.heading}
+            {t(item.heading)}
           </div>
         );
       }
@@ -223,7 +225,7 @@ export function ContextMenu({
           >
             <div className="menu-entry" role="menuitem" aria-haspopup="menu">
               {showLeading && <MenuLeading entry={item} />}
-              <span className="menu-entry-label">{item.label}</span>
+              <span className="menu-entry-label">{t(item.label)}</span>
               <span className="menu-submenu-arrow" aria-hidden="true">
                 <Icon name="chevron-right" />
               </span>
@@ -266,7 +268,7 @@ export function ContextMenu({
               aria-hidden="true"
             />
           )}
-          <span className="menu-entry-label">{item.label}</span>
+          <span className="menu-entry-label">{t(item.label)}</span>
           {item.shortcut && (
             <span className="menu-shortcut">{item.shortcut}</span>
           )}

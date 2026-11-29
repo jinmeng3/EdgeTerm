@@ -26,6 +26,7 @@ import { ContextMenu, type MenuItem } from "../ContextMenu";
 import { DeleteProfileDialog } from "../DeleteProfileDialog";
 import { GroupNameDialog } from "../GroupNameDialog";
 import { Icon } from "../icons";
+import { useT } from "../../i18n";
 
 export const LOCAL_SHELL_PROFILE: SessionProfile = {
   id: "",
@@ -111,6 +112,7 @@ interface Props {
 }
 
 export function SessionPanel({ onEditProfile, onNewSession }: Props) {
+  const t = useT();
   const profiles = useStore((s) => s.profiles);
   const groups = useStore((s) => s.groups);
   const removeProfile = useStore((s) => s.removeProfile);
@@ -344,7 +346,7 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
       );
     const choices: MenuItem[] = [
       {
-        label: `${sectionLabel(profile.kind)} (no group)`,
+        label: `${t(sectionLabel(profile.kind))} (${t("no group")})`,
         checked: current === null,
         mark: "radio",
         action: move(null),
@@ -420,8 +422,8 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
               event.stopPropagation();
               onEditProfile(profile);
             }}
-            title="Edit"
-            aria-label="Edit"
+            title={t("Edit")}
+            aria-label={t("Edit")}
           >
             <Icon name="edit" />
           </button>
@@ -431,8 +433,8 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
               event.stopPropagation();
               void askDeleteProfile(profile);
             }}
-            title="Delete"
-            aria-label="Delete"
+            title={t("Delete")}
+            aria-label={t("Delete")}
           >
             <Icon name="close" />
           </button>
@@ -455,7 +457,7 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
         groups,
         row.group.kind,
         row.group.id,
-      )} · right-click for options`}
+      )} · ${t("right-click for options")}`}
     >
       <span className={`row-caret${row.collapsed ? "" : " is-open"}`}>
         <Icon name="chevron-right" />
@@ -474,7 +476,7 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
       <div className="panel-header">
         <div className="panel-title is-session">
           <Icon name="server" />
-          Session
+          {t("Session")}
         </div>
         <button
           className={`panel-action panel-power${
@@ -486,10 +488,12 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
           }}
           title={
             activeTab
-              ? `${POWER_TITLES[activeTab.state]} · ${tabTitle(activeTab)}`
-              : "No active session"
+              ? `${t(POWER_TITLES[activeTab.state])} · ${tabTitle(activeTab)}`
+              : t("No active session")
           }
-          aria-label={activeTab ? POWER_TITLES[activeTab.state] : "Disconnect"}
+          aria-label={
+            activeTab ? t(POWER_TITLES[activeTab.state]) : t("Disconnect")
+          }
         >
           {/* Power symbol: an open ring with a bar through the gap. */}
           <Icon name="plug" />
@@ -497,8 +501,8 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
         <button
           className="panel-action"
           onClick={() => onNewSession()}
-          title="New session"
-          aria-label="New session"
+          title={t("New session")}
+          aria-label={t("New session")}
         >
           <Icon name="add" />
         </button>
@@ -510,8 +514,8 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
         </span>
         <input
           value={filter}
-          placeholder="Filter sessions"
-          aria-label="Filter sessions"
+          placeholder={t("Filter sessions")}
+          aria-label={t("Filter sessions")}
           onChange={(event) => setFilter(event.target.value)}
         />
       </div>
@@ -527,14 +531,14 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
               onContextMenu={(event) =>
                 openMenu(event, kindMenu(section.kind))
               }
-              title="Right-click to add a group"
+              title={t("Right-click to add a group")}
             >
               <span
                 className={`row-caret${section.collapsed ? "" : " is-open"}`}
               >
                 <Icon name="chevron-right" />
               </span>
-              <span className="row-label">{section.label}</span>
+              <span className="row-label">{t(section.label)}</span>
               <span className="row-meta">{section.count}</span>
             </div>
 
@@ -548,7 +552,7 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
         ))}
         {filtering && sections.every((section) => section.count === 0) && (
           <div className="panel-empty">
-            No sessions match “{filter.trim()}”.
+            {t("No sessions match")} “{filter.trim()}”.
           </div>
         )}
       </div>
@@ -593,7 +597,7 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
           />
         ) : (
           <GroupNameDialog
-            title="Rename Group"
+            title={t("Rename Group")}
             location={describeLocation(
               groups,
               groupDialog.group.kind,

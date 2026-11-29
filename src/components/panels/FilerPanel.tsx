@@ -52,6 +52,7 @@ import { ContextMenu, type MenuItem } from "../ContextMenu";
 import { DeleteEntryDialog } from "../DeleteEntryDialog";
 import { FileIcon } from "../FileIcon";
 import { Icon } from "../icons";
+import { useT } from "../../i18n";
 import type { FileEntry, ThemeMode } from "../../types";
 
 interface MenuState {
@@ -138,6 +139,7 @@ const rememberPath = (source: string, path: string) => {
 };
 
 export function FilerPanel() {
+  const t = useT();
   const tab = useActiveTab();
   const theme = useStore((s) => s.theme);
   const sshFiles = Boolean(
@@ -245,7 +247,7 @@ export function FilerPanel() {
     })),
     "separator",
     ...(["ascending", "descending"] as const).map((direction) => ({
-      label: direction === "ascending" ? "Ascending" : "Descending",
+      label: t(direction === "ascending" ? "Ascending" : "Descending"),
       mark: "radio" as const,
       checked: sort.direction === direction,
       action: () => changeSort({ ...sort, direction }),
@@ -256,11 +258,11 @@ export function FilerPanel() {
     <button
       className={`filer-sort-column ${className}${sort.key === key ? " is-sorted" : ""}`}
       onClick={() => changeSort(toggleFileSort(sort, key))}
-      title={`Sort by ${FILE_SORT_LABELS[key]} (${toggleFileSort(sort, key).direction})`}
-      aria-label={`Sort by ${FILE_SORT_LABELS[key]}${sort.key === key ? `, ${sort.direction}` : ""}`}
+      title={`${t("Sort by")} ${t(FILE_SORT_LABELS[key])} (${t(toggleFileSort(sort, key).direction)})`}
+      aria-label={`${t("Sort by")} ${t(FILE_SORT_LABELS[key])}${sort.key === key ? `, ${t(sort.direction)}` : ""}`}
       aria-pressed={sort.key === key}
     >
-      {FILE_SORT_LABELS[key]}
+      {t(FILE_SORT_LABELS[key])}
       {sort.key === key && (
         <Icon name={sort.direction === "ascending" ? "arrow-up" : "arrow-down"} />
       )}
@@ -386,7 +388,7 @@ export function FilerPanel() {
       const parent = await openDialog({
         directory: true,
         multiple: false,
-        title: `Save folder “${entry.name}” into…`,
+        title: t("Save folder “{name}” into…").replace("{name}", entry.name),
       });
       if (typeof parent === "string") target = joinLocal(parent, entry.name);
     } else {
@@ -434,7 +436,7 @@ export function FilerPanel() {
     const parent = await openDialog({
       directory: true,
       multiple: false,
-      title: `Download ${picked.length} items into…`,
+      title: t("Download {count} items into…").replace("{count}", String(picked.length)),
     });
     if (typeof parent !== "string") return;
     setError(null);
@@ -451,18 +453,19 @@ export function FilerPanel() {
       present,
       "local",
       IS_MAC || IS_WINDOWS,
+      t,
     );
     if (collisions.blocked) {
       setError(collisions.blocked);
       return;
     }
     if (collisions.existing.length > 0) {
-      const prompt = replacePrompt(collisions.existing, "local");
+      const prompt = replacePrompt(collisions.existing, "local", t);
       const confirmed = await ask(prompt.message, {
-        title: "Download",
+        title: t("Download"),
         kind: "warning",
         okLabel: prompt.okLabel,
-        cancelLabel: "Cancel",
+        cancelLabel: t("Cancel"),
       });
       if (!confirmed) return;
     }
@@ -587,8 +590,10 @@ export function FilerPanel() {
       if (skipped > 0) {
         setError(
           skipped === sources.length
-            ? "Already in this folder"
-            : `${skipped} of ${sources.length} items were already in this folder`,
+            ? t("Already in this folder")
+            : t("{count} of {total} items were already in this folder")
+                .replace("{count}", String(skipped))
+                .replace("{total}", String(sources.length)),
         );
       }
     } catch (e) {
@@ -649,7 +654,11 @@ export function FilerPanel() {
       await api.startFileDrag(paths, (outcome) => {
         updateDragOut(null);
         if (outcome.error) {
-          setError(`Could not drag ${entry.name}: ${outcome.error}`);
+          setError(
+            t("Could not drag {name}: {error}")
+              .replace("{name}", entry.name)
+              .replace("{error}", outcome.error),
+          );
         }
       });
     } catch (e) {
@@ -683,7 +692,11 @@ export function FilerPanel() {
             break;
           case "failed":
             updateDragOut(null);
-            setError(`Could not drag ${entry.name}: ${event.error}`);
+            setError(
+              t("Could not drag {name}: {error}")
+                .replace("{name}", entry.name)
+                .replace("{error}", event.error),
+            );
             break;
         }
       });
@@ -792,7 +805,8 @@ export function FilerPanel() {
         // the copy that finished just before the release was seen.
         updateDragOut(null);
         setError(
-          `${entry.name} finished copying after the drag ended; drag it again to drop it`,
+          t("{name} finished copying after the drag ended; drag it again to drop it")
+            .replace("{name}", entry.name),
         );
       }
     } catch (e) {
@@ -897,7 +911,7 @@ export function FilerPanel() {
         if (ours) return;
         if (verdict.accept) dropFilesRef.current(payload.paths);
         // Never swallow a drop in silence; say why it was not taken.
-        else if (verdict.reason) setError(verdict.reason);
+        else if (verdict.reason) setError(t(verdict.reason));
         return;
       }
 
@@ -1007,13 +1021,13 @@ export function FilerPanel() {
       return;
     }
     const picked = await openDialog({
-      title: `Open “${entry.name}” with…`,
+      title: t("Open “{name}” with…").replace("{name}", entry.name),
       multiple: false,
       directory: false,
       ...(IS_MAC
         ? {
             defaultPath: "/Applications",
-            filters: [{ name: "Applications", extensions: ["app"] }],
+            filters: [{ name: t("Applications"), extensions: ["app"] }],
           }
         : { defaultPath: "/usr/bin" }),
     });
@@ -1053,7 +1067,7 @@ export function FilerPanel() {
     ...(remote
       ? [
           {
-            label: `Download ${picked.length} Items…`,
+            label: t("Download {count} items").replace("{count}", String(picked.length)),
             icon: "cloud-download" as const,
             disabled: busy,
             action: () => void downloadMany(picked),
@@ -1165,11 +1179,15 @@ export function FilerPanel() {
     if (!draft || !name || !path || atDrivesRoot) return;
     const label = draft.kind === "folder" ? "folder" : "file";
     if (name === "." || name === ".." || /[\\/]/.test(name)) {
-      setError(`"${name}" is not a valid ${label} name`);
+      setError(
+        t("“{name}” is not a valid {kind} name")
+          .replace("{name}", name)
+          .replace("{kind}", t(label)),
+      );
       return;
     }
     if (entries.some((entry) => entry.name === name)) {
-      setError(`"${name}" already exists in this folder`);
+      setError(t("“{name}” already exists in this folder").replace("{name}", name));
       return;
     }
     try {
@@ -1199,11 +1217,11 @@ export function FilerPanel() {
         : null
     : null;
   const transferLabel = transfer
-    ? TRANSFER_LABELS[transfer.kind][transfer.status]
+    ? t(TRANSFER_LABELS[transfer.kind][transfer.status])
     : "";
 
   const remoteTitle = (label: string) =>
-    remote ? label : `${label} (connected SSH sessions only)`;
+    remote ? label : `${label} (${t("connected SSH sessions only")})`;
   // The Windows drive list is virtual: drives can be opened but not created,
   // deleted or navigated above.
   const atDrivesRoot = !remoteId && path === api.LOCAL_DRIVES_ROOT;
@@ -1241,20 +1259,20 @@ export function FilerPanel() {
       <div className="panel-header">
         <div className="panel-title is-filer">
           <Icon name="folder" />
-          Filer
+          {t("Filer")}
           <span className="panel-badge">
-            {remote || offline ? tab?.info.protocol : "local"}
+            {remote || offline ? tab?.info.protocol : t("Local")}
           </span>
         </div>
       </div>
 
       {/* Upload and download stay visible on local sessions, just disabled. */}
-      <div className="filer-toolbar" role="toolbar" aria-label="File actions">
+      <div className="filer-toolbar" role="toolbar" aria-label={t("File actions")}>
         <button
           className="panel-action filer-action"
           onClick={() => setCreating({ kind: "file", name: "" })}
-          title="New file"
-          aria-label="New file"
+          title={t("New file")}
+          aria-label={t("New file")}
           disabled={busy || !path || atDrivesRoot}
         >
           <Icon name="new-file" />
@@ -1262,8 +1280,8 @@ export function FilerPanel() {
         <button
           className="panel-action filer-action"
           onClick={() => setCreating({ kind: "folder", name: "" })}
-          title="New folder"
-          aria-label="New folder"
+          title={t("New folder")}
+          aria-label={t("New folder")}
           disabled={busy || !path || atDrivesRoot}
         >
           <Icon name="new-folder" />
@@ -1278,8 +1296,8 @@ export function FilerPanel() {
             const rect = event.currentTarget.getBoundingClientRect();
             setUploadMenu({ x: rect.left, y: rect.bottom + 2 });
           }}
-          title={remoteTitle("Upload files or folders")}
-          aria-label="Upload files or folders"
+          title={remoteTitle(t("Upload files or folders"))}
+          aria-label={t("Upload files or folders")}
           aria-haspopup="menu"
           aria-expanded={uploadMenu !== null}
           disabled={!remote || busy || !path}
@@ -1291,10 +1309,10 @@ export function FilerPanel() {
           onClick={() => downloadSelection(selected)}
           title={remoteTitle(
             selected.length > 1
-              ? `Download ${selected.length} items`
-              : "Download file or folder",
+              ? t("Download {count} items").replace("{count}", String(selected.length))
+              : t("Download file or folder"),
           )}
-          aria-label="Download file or folder"
+          aria-label={t("Download file or folder")}
           disabled={!remote || selected.length === 0 || busy}
         >
           <Icon name="cloud-download" />
@@ -1302,8 +1320,8 @@ export function FilerPanel() {
         <button
           className="panel-action filer-action"
           onClick={() => void load(path)}
-          title="Refresh"
-          aria-label="Refresh"
+          title={t("Refresh")}
+          aria-label={t("Refresh")}
           disabled={busy || offline}
         >
           <Icon name="refresh" />
@@ -1320,8 +1338,8 @@ export function FilerPanel() {
             const rect = event.currentTarget.getBoundingClientRect();
             setSortMenu(sortMenu ? null : { x: rect.left, y: rect.bottom + 2 });
           }}
-          title={`Sort by ${FILE_SORT_LABELS[sort.key]} (${sort.direction}); folders first`}
-          aria-label="Sort files"
+          title={`${t("Sort by")} ${t(FILE_SORT_LABELS[sort.key])} (${t(sort.direction)}); ${t("folders first")}`}
+          aria-label={t("Sort files")}
           aria-haspopup="menu"
           aria-expanded={sortMenu !== null}
         >
@@ -1330,8 +1348,8 @@ export function FilerPanel() {
         <button
           className="panel-action filer-action filer-action-danger"
           onClick={() => selected.length === 1 && setPendingDelete(selected[0])}
-          title={selected.length > 1 ? "Delete (one item at a time)" : "Delete"}
-          aria-label="Delete"
+          title={t(selected.length > 1 ? "Delete (one item at a time)" : "Delete")}
+          aria-label={t("Delete")}
           disabled={selected.length !== 1 || busy || atDrivesRoot}
         >
           <Icon name="trash" />
@@ -1369,8 +1387,8 @@ export function FilerPanel() {
         <button
           className="panel-action filer-action"
           onClick={goUp}
-          title="Parent folder"
-          aria-label="Parent folder"
+          title={t("Parent folder")}
+          aria-label={t("Parent folder")}
           disabled={busy || !path || atDrivesRoot}
         >
           <Icon name="arrow-up" />
@@ -1378,8 +1396,8 @@ export function FilerPanel() {
         <button
           className="panel-action filer-action"
           onClick={() => tab && void revealCwdInFiler(tab.info.id)}
-          title={revealKey ? `Terminal folder (${revealKey})` : "Terminal folder"}
-          aria-label="Terminal folder"
+          title={revealKey ? `${t("Terminal folder")} (${revealKey})` : t("Terminal folder")}
+          aria-label={t("Terminal folder")}
           disabled={busy || !canReveal}
         >
           <Icon name="target" />
@@ -1407,12 +1425,12 @@ export function FilerPanel() {
         onContextMenu={(event) => openMenu(event, folderMenu())}
         aria-label={
           remote
-            ? `${tab?.info.protocol.toUpperCase()} file list. Drop files or folders here to upload, or drag an entry out of the window to download it.`
-            : "Local file list. Drop files or folders here to copy them into this folder, or drag an entry out of the window."
+            ? t("Remote file list. Drop files or folders here to upload, or drag an entry out of the window to download it.")
+            : t("Local file list. Drop files or folders here to copy them into this folder, or drag an entry out of the window.")
         }
       >
         {offlineReason && !error && (
-          <div className="panel-empty">{offlineReason}</div>
+          <div className="panel-empty">{t(offlineReason)}</div>
         )}
         {error && <div className="panel-empty">{error}</div>}
         {creating !== null && (
@@ -1426,7 +1444,7 @@ export function FilerPanel() {
               autoFocus
               value={creating.name}
               placeholder={
-                creating.kind === "folder" ? "New folder name" : "New file name"
+                creating.kind === "folder" ? t("New folder name") : t("New file name")
               }
               onChange={(event) =>
                 setCreating({ ...creating, name: event.target.value })
@@ -1465,7 +1483,7 @@ export function FilerPanel() {
                   targets.length > 1 ? selectionMenu(targets) : entryMenu(entry),
                 );
               }}
-              title={entryTitle(entry)}
+              title={entryTitle(entry, t)}
             >
               <FilerEntryIcon
                 name={entry.name}
@@ -1514,8 +1532,13 @@ export function FilerPanel() {
             aria-valuenow={transferPercent ?? undefined}
             aria-valuetext={
               transfer.total > 0
-                ? `${formatBytes(transfer.transferred)} of ${formatBytes(transfer.total)} at ${formatBytes(transfer.bytesPerSecond)} per second`
-                : `${formatBytes(transfer.transferred)} at ${formatBytes(transfer.bytesPerSecond)} per second`
+                ? t("{transferred} of {total} at {speed} per second")
+                    .replace("{transferred}", formatBytes(transfer.transferred))
+                    .replace("{total}", formatBytes(transfer.total))
+                    .replace("{speed}", formatBytes(transfer.bytesPerSecond))
+                : t("{transferred} at {speed} per second")
+                    .replace("{transferred}", formatBytes(transfer.transferred))
+                    .replace("{speed}", formatBytes(transfer.bytesPerSecond))
             }
           >
             <div className="filer-transfer-label">
@@ -1524,9 +1547,9 @@ export function FilerPanel() {
               </span>
               <span className="filer-transfer-value">
                 {transfer.status === "error"
-                  ? "Failed"
+                  ? t("Failed")
                   : transfer.status === "cancelled"
-                    ? "Cancelled"
+                    ? t("Cancelled")
                     : transferPercent === null
                       ? formatBytes(transfer.transferred)
                       : `${transferPercent}%`}
@@ -1535,8 +1558,8 @@ export function FilerPanel() {
                 <button
                   className="panel-action filer-action filer-transfer-cancel"
                   onClick={cancelTransfer}
-                  title="Cancel"
-                  aria-label={`Cancel: ${transfer.name}`}
+                  title={t("Cancel")}
+                  aria-label={`${t("Cancel")}: ${transfer.name}`}
                 >
                   <Icon name="close" />
                 </button>
@@ -1559,7 +1582,7 @@ export function FilerPanel() {
                 {formatBytes(transfer.transferred)}
                 {transfer.total > 0 && ` / ${formatBytes(transfer.total)}`}
               </span>
-              <span title="Transfer speed">
+              <span title={t("Transfer speed")}>
                 {formatBytes(transfer.bytesPerSecond)}/s
               </span>
             </div>
@@ -1567,18 +1590,18 @@ export function FilerPanel() {
         ) : dragOver?.accept ? (
           <span className="filer-drop-message">
             {remote
-              ? "Drop files or folders to upload"
-              : "Drop files or folders to copy here"}
+              ? t("Drop files or folders to upload")
+              : t("Drop files or folders to copy here")}
           </span>
         ) : dragOver?.reason ? (
-          <span className="filer-drop-blocked">{dragOver.reason}</span>
+          <span className="filer-drop-blocked">{t(dragOver.reason)}</span>
         ) : (
           <>
             <span>
-              {formatEntrySummary(entries)}
-              {selected.length > 1 && ` · ${selected.length} selected`}
+              {formatEntrySummary(entries, t)}
+              {selected.length > 1 && ` · ${selected.length} ${t("selected")}`}
             </span>
-            {busy && <span>working…</span>}
+            {busy && <span>{t("working…")}</span>}
           </>
         )}
       </div>
@@ -1710,20 +1733,23 @@ function entryKind(entry: FileEntry): FilerEntryKind {
   return entry.isDir ? "directory" : "file";
 }
 
-function entryKindLabel(kind: FilerEntryKind): string {
-  if (kind === "directory") return "Folder";
-  if (kind === "symlink") return "Link";
-  return "File";
+function entryKindLabel(
+  kind: FilerEntryKind,
+  t: (text: string) => string,
+): string {
+  if (kind === "directory") return t("Folder");
+  if (kind === "symlink") return t("Link");
+  return t("File");
 }
 
-function entryTitle(entry: FileEntry): string {
+function entryTitle(entry: FileEntry, t: (text: string) => string): string {
   const kind = entryKind(entry);
-  const attributes = [entryKindLabel(kind)];
+  const attributes = [entryKindLabel(kind, t)];
   const size = formatEntrySize(entry);
   if (size) attributes.push(size);
   if (entry.permissions !== null) {
     attributes.push(
-      `Mode ${(entry.permissions & 0o7777).toString(8).padStart(4, "0")}`,
+      `${t("Mode")} ${(entry.permissions & 0o7777).toString(8).padStart(4, "0")}`,
     );
   }
   if (entry.owner) {
@@ -1741,7 +1767,10 @@ function formatEntrySize(entry: FileEntry): string {
   return entry.isDir || entry.isSymlink ? "" : formatBytes(entry.size);
 }
 
-function formatEntrySummary(entries: FileEntry[]): string {
+function formatEntrySummary(
+  entries: FileEntry[],
+  t: (text: string) => string,
+): string {
   let folders = 0;
   let files = 0;
   let links = 0;
@@ -1753,11 +1782,11 @@ function formatEntrySummary(entries: FileEntry[]): string {
   }
 
   const parts = [
-    folders > 0 ? `${folders} ${folders === 1 ? "folder" : "folders"}` : "",
-    files > 0 ? `${files} ${files === 1 ? "file" : "files"}` : "",
-    links > 0 ? `${links} ${links === 1 ? "link" : "links"}` : "",
+    folders > 0 ? `${folders} ${t(folders === 1 ? "folder" : "folders")}` : "",
+    files > 0 ? `${files} ${t(files === 1 ? "file" : "files")}` : "",
+    links > 0 ? `${links} ${t(links === 1 ? "link" : "links")}` : "",
   ].filter(Boolean);
-  return parts.length > 0 ? parts.join(" · ") : "0 items";
+  return parts.length > 0 ? parts.join(" · ") : t("0 items");
 }
 
 function formatDate(seconds: number | null): string {

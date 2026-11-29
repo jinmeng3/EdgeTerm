@@ -55,6 +55,7 @@ import {
   type SessionState,
 } from "./types";
 import { useUpdater } from "./updater";
+import { useT } from "./i18n";
 
 // The largest dialog in the application, and one nothing shows until the user
 // asks for a session, so it is not part of what the window opens with.
@@ -75,6 +76,7 @@ const hasLiveSessions = () =>
     .tabs.some((tab) => tab.state === "connecting" || tab.state === "connected");
 
 export default function App() {
+  const t = useT();
   const updater = useUpdater();
   const activeId = useStore((s) => s.activeId);
   const panels = useStore((s) => s.panels);
@@ -700,15 +702,13 @@ export default function App() {
             style={{ width: 380 }}
             onMouseDown={(event) => event.stopPropagation()}
           >
-            <div className="dialog-header">About EdgeTerm</div>
+            <div className="dialog-header">{t("About EdgeTerm")}</div>
             <div className="dialog-body" style={{ lineHeight: 1.7 }}>
               <strong>
                 EdgeTerm{updater.appVersion ? ` ${updater.appVersion}` : ""}
               </strong>
               <span>
-                A small, fast terminal, SSH, SFTP, FTP and serial client. The
-                installer is tiny, it starts instantly, and it stays out of
-                your way.
+                {t("A small, fast terminal, SSH, SFTP, FTP and serial client. The installer is tiny, it starts instantly, and it stays out of your way.")}
               </span>
               <span style={{ color: "var(--fg-faint)" }}>
                 Made by miskin ·{" "}
@@ -728,7 +728,7 @@ export default function App() {
             </div>
             <div className="dialog-footer">
               <button className="btn" onClick={() => setAboutOpen(false)}>
-                Close
+                {t("Close")}
               </button>
             </div>
           </div>

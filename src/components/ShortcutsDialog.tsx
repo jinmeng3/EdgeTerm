@@ -1,3 +1,4 @@
+import { useT } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 
 import { IS_MAC } from "../platform";
@@ -31,6 +32,11 @@ const FIXED_SHORTCUTS: { keys: string; label: string }[] = IS_MAC
  * `chordProblem`).
  */
 export function ShortcutsDialog({ bindings, onApply, onClose }: Props) {
+  const t = useT();
+  const fixedShortcuts = FIXED_SHORTCUTS.map((shortcut) => ({
+    ...shortcut,
+    label: t(shortcut.label),
+  }));
   const dialogRef = useRef<HTMLFormElement>(null);
   const [draft, setDraft] = useState<ShortcutBindings>(() => ({ ...bindings }));
   const [recording, setRecording] = useState<ShortcutCommand | null>(null);
@@ -51,7 +57,19 @@ export function ShortcutsDialog({ bindings, onApply, onClose }: Props) {
       if (!chord) return;
       const problem = chordProblem(chord);
       if (problem) {
-        setNotice(problem);
+        const reserved = /^(.*) is already (.*)\.$/.exec(problem);
+        const tabSwitch = /^(.*) switches to tab (\d+)\.$/.exec(problem);
+        setNotice(
+          reserved
+            ? t("{keys} is already {owner}.")
+                .replace("{keys}", reserved[1])
+                .replace("{owner}", t(reserved[2]))
+            : tabSwitch
+              ? t("{keys} switches to tab {number}.")
+                  .replace("{keys}", tabSwitch[1])
+                  .replace("{number}", tabSwitch[2])
+              : t(problem),
+        );
         return;
       }
       // One chord, one command: whoever held it before gives it up, so the
@@ -61,7 +79,11 @@ export function ShortcutsDialog({ bindings, onApply, onClose }: Props) {
       );
       setRecording(null);
       setNotice(
-        taken ? `${chordLabel(chord)} was taken from ${taken.label}.` : null,
+        taken
+        ? t("{keys} was taken from {label}.")
+            .replace("{keys}", chordLabel(chord))
+            .replace("{label}", t(taken.label))
+        : null,
       );
       setDraft((current) => {
         const next = { ...current, [recording]: chord };
@@ -107,7 +129,7 @@ export function ShortcutsDialog({ bindings, onApply, onClose }: Props) {
           onApply(draft);
         }}
       >
-        <div className="dialog-header">Keyboard Shortcuts</div>
+        <div className="dialog-header">{t("Keyboard Shortcuts")}</div>
         <div className="dialog-body shortcuts-dialog-body">
           <div className="shortcuts-list">
             {SHORTCUT_COMMANDS.map(({ id, label, hint }) => {
@@ -116,31 +138,31 @@ export function ShortcutsDialog({ bindings, onApply, onClose }: Props) {
               return (
                 <div key={id} className="shortcut-row">
                   <span className="shortcut-command">
-                    <strong>{label}</strong>
-                    <small>{hint}</small>
+                    <strong>{t(label)}</strong>
+                    <small>{t(hint)}</small>
                   </span>
                   <button
                     type="button"
                     className={`shortcut-key${armed ? " is-recording" : ""}${
                       !armed && !chord ? " is-unset" : ""
                     }`}
-                    aria-label={`${label} shortcut`}
+                    aria-label={t("Shortcut for {label}").replace("{label}", t(label))}
                     onClick={() => {
                       setNotice(null);
                       setRecording(armed ? null : id);
                     }}
                   >
                     {armed
-                      ? "Press keys…"
+                      ? t("Press keys…")
                       : chord
                         ? chordLabel(chord)
-                        : "Unassigned"}
+                        : t("Unassigned")}
                   </button>
                   <button
                     type="button"
                     className="shortcut-clear"
-                    title="Remove shortcut"
-                    aria-label={`Remove the ${label} shortcut`}
+                    title={t("Remove shortcut")}
+                    aria-label={t("Remove shortcut for {label}").replace("{label}", t(label))}
                     disabled={!chord}
                     onClick={() => unassign(id)}
                   >
@@ -154,13 +176,12 @@ export function ShortcutsDialog({ bindings, onApply, onClose }: Props) {
           <p className="shortcuts-notice" role="status">
             {notice ??
               (recording
-                ? "Press the combination, or Esc to keep the current one."
+                ? t("Press the combination, or Esc to keep the current one.")
                 : "")}
           </p>
-
           <div className="shortcuts-fixed">
-            <strong>Fixed</strong>
-            {FIXED_SHORTCUTS.map(({ keys, label }) => (
+            <strong>{t("Fixed")}</strong>
+            {fixedShortcuts.map(({ keys, label }) => (
               <span key={keys}>
                 <kbd>{keys}</kbd> {label}
               </span>
@@ -177,13 +198,13 @@ export function ShortcutsDialog({ bindings, onApply, onClose }: Props) {
               setDraft(defaultShortcuts());
             }}
           >
-            Reset Defaults
+            {t("Reset Defaults")}
           </button>
           <button type="button" className="btn" onClick={onClose}>
-            Cancel
+            {t("Cancel")}
           </button>
           <button type="submit" className="btn is-primary">
-            Apply
+            {t("Apply")}
           </button>
         </div>
       </form>
