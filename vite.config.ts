@@ -43,4 +43,32 @@ export default defineConfig(async () => ({
       ignored: ["**/src-tauri/**"],
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        // fileIcons.ts is lazy-loaded, but its eager SVG glob otherwise creates
+        // one 1 MB chunk. Keep each icon group small without emitting one asset
+        // file per icon.
+        manualChunks(id) {
+          const normalizedId = id.replace(/\\/g, "/");
+          if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(normalizedId)) return "react-vendor";
+          if (normalizedId.includes("/node_modules/@xterm/")) return "xterm";
+
+          const iconDirectory = "/node_modules/material-icon-theme/icons/";
+          const iconDirectoryIndex = normalizedId.indexOf(iconDirectory);
+          if (iconDirectoryIndex === -1) return;
+          const iconPath = normalizedId
+            .slice(iconDirectoryIndex + iconDirectory.length)
+            .split("?")[0];
+          if (!iconPath.endsWith(".svg")) return;
+
+          let hash = 0;
+          for (const character of iconPath) {
+            hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+          }
+          return `material-icons-${hash % 8}`;
+        },
+      },
+    },
+  },
 }));
