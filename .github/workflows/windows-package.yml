@@ -1,0 +1,59 @@
+name: Windows Package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  nsis:
+    name: Windows x64 NSIS
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Remove stale bundle outputs
+        shell: bash
+        run: |
+          node -e "require('node:fs').rmSync('src-tauri/target/release/bundle', { recursive: true, force: true })"
+
+      - name: Build Windows NSIS installer
+        run: bun run tauri:build:nsis
+
+      - name: Upload NSIS installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: EdgeTerm-${{ github.ref_name }}-windows-x64-nsis
+          path: dist/EdgeTerm_*_x64-setup.exe
+          if-no-files-found: error
+          retention-days: 14
