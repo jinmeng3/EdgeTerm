@@ -72,9 +72,7 @@ type SemanticPalette = Record<
 //   pink    hashes
 //   slate   debug class, HTTP versions, diff headers, timezone
 //   gray    comments, muted permission bits, disabled states
-// Monokai-derived, as WindTerm's dige-black scheme is, tuned so every entry
-// clears 4.5:1 on the #1f1f1f terminal background. That matters because the
-// renderer's minimum-contrast pass would otherwise shift these hues.
+// Tuned for the terminal palette so every entry clears 4.5:1 on the #1f1f1f terminal background.
 const DARK_SEMANTICS: SemanticPalette = {
   rose: "#ff6188",
   red: "#ff5c57",
@@ -97,9 +95,7 @@ const DARK_SEMANTICS: SemanticPalette = {
   gray: "#8c8c8c",
 };
 
-// The same hues pulled down to 4.5:1 on white. WindTerm's own light scheme
-// uses web-color names (Plum, DarkOrange, DodgerBlue) that fall well short
-// of that, so these are darker cousins rather than copies.
+// Darker light-theme counterparts tuned for 4.5:1 contrast on white.
 const LIGHT_SEMANTICS: SemanticPalette = {
   rose: "#d6336c",
   red: "#d32f2f",
@@ -125,9 +121,6 @@ const LIGHT_SEMANTICS: SemanticPalette = {
 export const SEMANTIC_PALETTES: Record<ThemeMode, SemanticPalette> = {
   dark: DARK_SEMANTICS,
   light: LIGHT_SEMANTICS,
-  // serialX paints on the same two papers — its dark canvas is a shade
-  // deeper and bluer, its light one is the same white — so the hues carry
-  // over and only the background the bands blend over changes.
   "serialx-dark": DARK_SEMANTICS,
   "serialx-light": LIGHT_SEMANTICS,
 };
@@ -188,7 +181,7 @@ export let SEMANTIC_COLORS: SemanticPalette = SEMANTIC_PALETTES.dark;
 let BANDS: SemanticBands = SEMANTIC_BANDS.dark;
 
 // Which engine reads a line. A serialX theme brings serialX's highlighter
-// with it; the other two use the WindTerm-derived one below.
+// with it; the remaining themes use the standard highlighter below.
 let READ_AS_SERIALX = false;
 
 export function setSemanticColorTheme(mode: ThemeMode) {
@@ -204,7 +197,7 @@ export function setSemanticColorTheme(mode: ThemeMode) {
  * it whole, serialX's reads a line down to the parts of a token.
  */
 export function semanticLine(text: string): SemanticLine {
-  return READ_AS_SERIALX ? serialxLine(text) : windtermLine(text);
+  return READ_AS_SERIALX ? serialxLine(text) : linuxLine(text);
 }
 
 function gitStatusColor(status: string): string {
@@ -261,7 +254,7 @@ function addColorRuns(
   }
 }
 
-/** Colors an `ls -l` mode string bit by bit, WindTerm style. */
+/** Colors an `ls -l` mode string bit by bit. */
 function permissionBitColor(index: number, ch: string): string {
   const C = SEMANTIC_COLORS;
   if (index === 0) return ch === "-" ? C.gray : C.purple;
@@ -354,7 +347,31 @@ function isTableHeader(text: string): boolean {
 const MAX_RANGES_PER_LINE = 240;
 const PUNCTUATION_MAX_LENGTH = 1000;
 
-function windtermLine(text: string): SemanticLine {
+const SHELL_COMMAND =
+  /(?:^|[|])[\t ]{0,99}((?!\d+\.)[\w.-]+)(?=$|\s)/g;
+const POWERSHELL_COMMAND =
+  /(?:^|[|])[\t ]{0,99}((?!\d+\.)[\w.-]+)(?!:)(?=$|\s)/g;
+const SHELL_VARIABLE = /\$(?:\{[^}\s]+\}|[A-Za-z_][\w]*(?::[A-Za-z_][\w]*)*|\d+|[@#?$!*_-])/g;
+const SHELL_OPTION = /--?[A-Za-z][\w-]*/g;
+const POWERSHELL_OPTION = /(?:--?|\/)[A-Za-z][\w-]*/g;
+const SHELL_OPERATOR =
+  /-->|<--|&&|\|\||>>|<<|=>|->|::|==|!=|<=|>=|\+=|-=|\*\*|[-=;|?*$<>&+:#.%,~!\/]|\(|\)|\[|\]|\{|\}/g;
+const POWERSHELL_OPERATOR = /-(?:and|or|not|eq|ne|gt|ge|lt|le|match|notmatch|like|notlike|contains|notcontains|in|notin|is|isnot|as|replace|split|join)\b/gi;
+const SHELL_IPV4 =
+  /(?:^|[^\w:])((?:(?:[01]?\d\d?|2[0-4]\d|25[0-5])\.){3}(?:[01]?\d\d?|2[0-4]\d|25[0-5]))(?![\w:])/g;
+const SHELL_IPV6 =
+  /(?:^|[^\w:])((?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:)*[0-9a-f]{0,4}::(?:[0-9a-f]{0,4}:)*[0-9a-f]{0,4})(?:%[A-Za-z0-9._-]+)?)(?![\w:])/gi;
+const SHELL_MAC = /(?:^|[^\w])((?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})(?![\w])/gi;
+const LINUX_INPUT_PATH =
+  /(?:^|[\s=(\[{' `])((?:~|\.{1,2})?\/(?:[\w\p{L}.@%+,-]+\/)*[\w\p{L}.@%+,-]+\/?)/gu;
+const LINUX_RELATIVE_PATH =
+  /(?:^|[\s=(\[{' `])((?:[\w\p{L}.@%+,-]+\/)+[\w\p{L}.@%+,-]+)/gu;
+const POWERSHELL_INPUT_PATH =
+  /(?:^|[\s=(\[{' `])((?:\.\.?[\\/]|[A-Za-z]:[\\/]|\\\\)[^\s<>|"'`,;]+)/gu;
+const SHELL_HEX_NUMBER = /(?:^|\s)(0x[0-9a-f]+|(?:[0-9a-f]{4}){1,2})\b/gi;
+const SHELL_NUMBER =
+  /(?:^|[^\w.])(\d+(?:\.\d+)*(?:e[+-]?\d+)?%?)(?![\w.])/gi;
+function linuxLine(text: string): SemanticLine {
   const C = SEMANTIC_COLORS;
   const ranges: SemanticRange[] = [];
   let band: string | undefined;
@@ -486,10 +503,9 @@ function windtermLine(text: string): SemanticLine {
   }
 
   // Shell prompts: user, host, working directory and prompt sign each get a
-  // distinct hue when the shell theme itself did not provide one. Everything
-  // after the sign is the user's input, which is deliberately left untouched:
-  // it may be half-typed (a line left behind by tab completion or Ctrl-C),
-  // and the shell's own highlighting owns it anyway.
+  // distinct hue when the shell theme itself did not provide one. For an
+  // active prompt, commandFrom marks editable input; token ranges below color
+  // it while the terminal paint guard keeps explicit ANSI/shell colors first.
   let commandFrom = -1;
   const windowsPrompt = wholeLine ? null : WINDOWS_PROMPT.exec(text);
   const userPrompt =
@@ -520,9 +536,103 @@ function windtermLine(text: string): SemanticLine {
     }
   }
   if (commandFrom >= 0) {
-    claimed.fill(1, commandFrom);
+    const commandText = text.slice(commandFrom);
+    if (commandText.trim()) {
+      const powershellInput = windowsPrompt?.[1] === "PS";
+      const addInputMatches = (pattern: RegExp, color: string) => {
+        for (const match of commandText.matchAll(pattern)) {
+          if (match.index !== undefined) {
+            const start = commandFrom + match.index;
+            add(start, start + match[0].length, color);
+          }
+        }
+      };
+      const addInputCaptureMatches = (pattern: RegExp, color: string) => {
+        for (const match of commandText.matchAll(pattern)) {
+          if (match.index === undefined || !match[1]) continue;
+          const offset = match[0].indexOf(match[1]);
+          if (offset < 0) continue;
+          const start = commandFrom + match.index + offset;
+          add(start, start + match[1].length, color);
+        }
+      };
+
+      // Strings claim their contents before commands or operators, including
+      // unfinished input and shell-specific escape rules.
+      let quote = "";
+      let quoteStart = -1;
+      for (let i = commandFrom; i < text.length; i += 1) {
+        const ch = text[i];
+        if (!quote) {
+          if (ch === "'" || ch === '"') {
+            quote = ch;
+            quoteStart = i;
+          }
+          continue;
+        }
+        if (
+          (powershellInput && ch === "`") ||
+          (!powershellInput && quote === '"' && ch === "\\")
+        ) {
+          i += 1;
+          continue;
+        }
+        if (powershellInput && quote === "'" && ch === "'" && text[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        if (ch === quote) {
+          add(quoteStart, i + 1, C.yellow);
+          quote = "";
+        }
+      }
+      if (quote) add(quoteStart, text.length, C.yellow);
+
+      const commandPattern = powershellInput ? POWERSHELL_COMMAND : SHELL_COMMAND;
+      for (const match of commandText.matchAll(commandPattern)) {
+        if (match.index === undefined || !match[1]) continue;
+        const offset = match[0].indexOf(match[1]);
+        if (offset < 0) continue;
+        const start = commandFrom + match.index + offset;
+        add(start, start + match[1].length, C.cyan);
+      }
+
+      addInputMatches(SHELL_VARIABLE, C.coral);
+      addInputCaptureMatches(SHELL_IPV4, C.mint);
+      addInputCaptureMatches(SHELL_IPV6, C.mint);
+      addInputCaptureMatches(SHELL_MAC, C.mint);
+      if (powershellInput) {
+        addInputCaptureMatches(POWERSHELL_INPUT_PATH, C.yellow);
+      } else {
+        addInputCaptureMatches(LINUX_INPUT_PATH, C.yellow);
+        addInputCaptureMatches(LINUX_RELATIVE_PATH, C.yellow);
+      }
+      addInputCaptureMatches(SHELL_HEX_NUMBER, C.purple);
+      addInputCaptureMatches(SHELL_NUMBER, C.purple);
+      if (powershellInput) {
+        addInputMatches(POWERSHELL_OPERATOR, C.lime);
+        addInputMatches(POWERSHELL_OPTION, C.orange);
+      } else {
+        addInputMatches(SHELL_OPTION, C.orange);
+      }
+      addInputMatches(SHELL_OPERATOR, C.lime);
+    }
     return { ranges };
   }
+  // Linux help-page and distribution messages: section names and command
+  // names are structural tokens, while status words keep the lexer classes.
+  if (/^(?:usage:|options:|commands:|positional arguments:|optional arguments:)/i.test(text.trim())) {
+    const start = text.indexOf(text.trim());
+    const colon = text.indexOf(":", start);
+    add(start, colon >= 0 ? colon : text.length, C.violet);
+  }
+  if (/^(?:Welcome to|\* Documentation:|\* Management:|\* Support:|Last login:|The following built-in and plugins|A tool for managing and deploying)/i.test(text.trim())) {
+    add(0, text.length, C.blue);
+  }
+  if (/\b(?:update(?:s| can| is)|security updates?|extended security maintenance|ESM|apt list|apt update|sudo apt)\b/i.test(text)) {
+    addMatches(/\b(?:update(?:s| can| is)|security updates?|extended security maintenance|ESM|apt list|apt update|sudo apt)\b/gi, C.amber);
+  }
+
 
   // Build-tool progress verbs (cargo, npm, git, pip) at the start of a line.
   addCaptureMatches(
@@ -662,19 +772,18 @@ function windtermLine(text: string): SemanticLine {
 
   // Log levels and lifecycle states, including Kubernetes, Docker and systemd
   // vocabulary. More severe or specific classes run first so a generic
-  // success/failure rule cannot mask them. The word lists extend WindTerm's
-  // lexer, so negations like "not"/"no"/"cannot" read as failures and
-  // "yes"/"ok"/"valid" as successes.
+  // success/failure rule cannot mask them. Negations like "not"/"no"/"cannot"
+  // read as failures and "yes"/"ok"/"valid" as successes.
   addMatches(
     /\b(?:alert|crit(?:ical)?|emerg(?:ency)?|fatal|panic|segfault|traceback|aborted|corrupt(?:ed|ion)?|CrashLoopBackOff|ImagePullBackOff|ErrImagePull|OOMKilled|Evicted)\b/gi,
     C.rose,
   );
   addMatches(
-    /\b(?:bad|cannot|can't|couldn't|denied|error|errors|exception|fail(?:ed|ure|ures|ing)?|forbidden|incorrect|invalid|missing|no|not|refused|rejected|timeout|timed out|unable|unhealthy|unreachable|unsupported|wrong|NotReady|BackOff|Degraded)\b/gi,
+    /\b(?:bad|cannot|can't|couldn't|denied|error|errors|exception|fail(?:ed|ure|ures|ing)?|false|forbidden|important|incorrect|invalid|missing|no|not|refused|rejected|timeout|timed out|unable|unhealthy|unreachable|unknown|unsupported|wrong|NotReady|BackOff|Degraded)\b/gi,
     C.red,
   );
   addMatches(
-    /\b(?:caution|closed|deprecated|disconnected|exited|killed|terminated|terminating|unstable|warn(?:ing)?|paused|ContainerCreating|PodInitializing|Init:\d+\/\d+)\b/gi,
+    /\b(?:caution|closed|deprecated|disconnected|exited|killed|sudo|terminated|terminating|unstable|warn(?:ing)?|paused|ContainerCreating|PodInitializing|Init:\d+\/\d+)\b/gi,
     C.amber,
   );
   addMatches(
@@ -682,18 +791,19 @@ function windtermLine(text: string): SemanticLine {
     C.coral,
   );
   addMatches(
-    /\b(?:active|available|completed?|connected|correct|done|enabled|healthy|loaded|ok|okay|online|pass(?:ed)?|ready|running|succe(?:ss|eded|ssful|ssfully)|supported|valid|yes)\b/gi,
+    /\b(?:active|available|can|completed?|connected|correct|correctly|done|enabled|healthy|known|loaded|ok|okay|online|pass(?:ed)?|ready|running|succe(?:ss|eded|ssful|ssfully)|supported|true|valid|yes)\b/gi,
     C.green,
   );
   // Docker's `Up 3 hours` status, case-sensitive so prose "up" stays plain.
   addMatches(/\bUp\b/g, C.green);
-  addMatches(/\b(?:debug|trace|verbose)\b/gi, C.slate);
+  addMatches(/\bdebug\b/gi, C.violet);
+  addMatches(/\b(?:trace|verbose)\b/gi, C.slate);
   addMatches(
-    /\b(?:info|notice|access|authentication|connection|disconnection|login|logout|password|permissions?)\b/gi,
+    /\b(?:info|notice|access|any|authentication|connection|disconnection|login|logout|operation|password|permissions?)\b/gi,
     C.blue,
   );
   addMatches(
-    /\b(?:cancelled|canceled|disabled|inactive|dead|offline|skipped|stopped|unknown)\b/gi,
+    /\b(?:cancelled|canceled|disabled|inactive|dead|offline|skipped|stopped)\b/gi,
     C.gray,
   );
 
@@ -708,6 +818,8 @@ function windtermLine(text: string): SemanticLine {
   }
   addMatches(/\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/g, C.orchid);
   addMatches(/\b\d{1,2}\/\d{1,2}\/\d{4}\b/g, C.orchid);
+  addMatches(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2}\b/g, C.orchid);
+  addMatches(/\b\d{8}T\d{6}Z?\b/gi, C.orchid);
   // `file.rs:42:17` positions are numbers, not a clock time.
   for (const match of text.matchAll(/\.\w{1,5}:(\d+)(?::(\d+))?\b/g)) {
     addParts(match, [
@@ -721,7 +833,7 @@ function windtermLine(text: string): SemanticLine {
   );
   addMatches(/\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/g, C.orchid);
   addMatches(
-    /\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}|\s?[AP]M)?\b/g,
+    /\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s?(?:Z|GMT|[+-]\d{2}:?\d{2}|[AP]M))?\b/g,
     C.green,
   );
   addMatches(
@@ -739,7 +851,7 @@ function windtermLine(text: string): SemanticLine {
     C.amber,
   );
   addMatches(/\b(?:\d+[dhms])+(?:\d+ms)?\b/g, C.amber);
-  addMatches(/\b(?:false|null|nil|none|true|undefined)\b/gi, C.purple);
+  addMatches(/\b(?:null|nil|none|undefined)\b/gi, C.purple);
 
   // Otherwise-unclassified numeric values: thousands separators, scientific
   // notation and negatives included.
