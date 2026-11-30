@@ -49,6 +49,7 @@ const open = (id: string, state: SessionState = "connected") =>
 
 beforeEach(() => {
   useStore.setState({ ...initialState }, true);
+  localStorage.removeItem("edgeterm.workspaceLayout");
 });
 
 describe("panes", () => {
@@ -84,6 +85,103 @@ describe("panes", () => {
     open("b");
     expect(stripOf(below)).toEqual(["b"]);
     expect(useStore.getState().activeId).toBe("b");
+  });
+
+  it("debounces pane size persistence while resizing", () => {
+    useStore.getState().splitPane(ROOT, "right");
+    vi.useFakeTimers();
+    try {
+      const store = useStore.getState();
+      const savedBeforeResize = JSON.parse(
+        localStorage.getItem("edgeterm.workspaceLayout") ?? "null",
+      );
+      store.resizeLayout([], 0, 0.1, 0.1);
+      vi.advanceTimersByTime(100);
+      expect(
+        JSON.parse(localStorage.getItem("edgeterm.workspaceLayout") ?? "null").sizes,
+      ).toEqual(savedBeforeResize.sizes);
+      store.resizeLayout([], 0, 0.1, 0.1);
+      vi.advanceTimersByTime(200);
+      const savedSizes = JSON.parse(
+        localStorage.getItem("edgeterm.workspaceLayout") ?? "null",
+      ).sizes as number[];
+      expect(savedSizes[0]).toBeCloseTo(0.7);
+      expect(savedSizes[1]).toBeCloseTo(0.3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("flushes a pending pane resize when the page hides", () => {
+    useStore.getState().splitPane(ROOT, "right");
+    vi.useFakeTimers();
+    try {
+      useStore.getState().resizeLayout([], 0, 0.2, 0.1);
+      window.dispatchEvent(new Event("pagehide"));
+      const savedSizes = JSON.parse(
+        localStorage.getItem("edgeterm.workspaceLayout") ?? "null",
+      ).sizes as number[];
+      expect(savedSizes[0]).toBeCloseTo(0.7);
+      expect(savedSizes[1]).toBeCloseTo(0.3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("restores saved panes empty without restoring their sessions", async () => {
+    const savedLayout = {
+      kind: "split",
+      direction: "row",
+      children: [
+        { kind: "leaf", paneId: "pane-7" },
+        { kind: "leaf", paneId: "pane-8" },
+      ],
+      sizes: [0.25, 0.75],
+    };
+    localStorage.setItem("edgeterm.workspaceLayout", JSON.stringify(savedLayout));
+    vi.resetModules();
+    const { useStore: restoredStore } = await import("./store");
+    const restored = restoredStore.getState();
+    expect(restored.layout).toEqual(savedLayout);
+    expect(restored.panes).toEqual([
+      { id: "pane-7", activeTabId: null },
+      { id: "pane-8", activeTabId: null },
+    ]);
+    expect(restored.tabs).toEqual([]);
+    expect(restored.activePaneId).toBe("pane-7");
+    expect(restored.splitPane("pane-7", "right")).toBe("pane-9");
+  });
+
+  it("falls back to one pane for an invalid saved layout", async () => {
+    localStorage.setItem(
+      "edgeterm.workspaceLayout",
+      JSON.stringify({
+        kind: "split",
+        direction: "row",
+        children: [
+          { kind: "leaf", paneId: "pane-7" },
+          { kind: "leaf", paneId: "pane-8" },
+        ],
+        sizes: [1],
+      }),
+    );
+    vi.resetModules();
+    const { useStore: restoredStore } = await import("./store");
+    const restored = restoredStore.getState();
+    expect(restored.panes).toHaveLength(1);
+    expect(restored.layout).toEqual({
+      kind: "leaf",
+      paneId: restored.panes[0].id,
+    });
+  });
+
+  it("removes persisted layout when panes collapse", async () => {
+    open("a");
+    open("b");
+    useStore.getState().splitPane(ROOT, "right", "b");
+    expect(localStorage.getItem("edgeterm.workspaceLayout")).not.toBeNull();
+    await useStore.getState().closeTab("b");
+    expect(localStorage.getItem("edgeterm.workspaceLayout")).toBeNull();
   });
 
   it("refuses to split a lone tab out of its own pane", () => {

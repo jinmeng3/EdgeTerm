@@ -8,6 +8,7 @@ import { commandHistory } from "./history";
 import {
   adjacentPane,
   leaf,
+  paneIds,
   removePane as removePaneFromLayout,
   resizeSplit,
   splitPane as splitPaneInLayout,
@@ -168,6 +169,7 @@ const GUTTER_MODE_KEY = "edgeterm.gutterMode";
 const LANGUAGE_KEY = "edgeterm.language";
 const PANELS_KEY = "edgeterm.panels";
 const PANEL_DOCKS_KEY = "edgeterm.panelDocks";
+const WORKSPACE_LAYOUT_KEY = "edgeterm.workspaceLayout";
 const THEME_KEY = "edgeterm.theme";
 const SUGGESTIONS_KEY = "edgeterm.suggestions";
 const RIGHT_CLICK_KEY = "edgeterm.rightClick";
@@ -780,6 +782,146 @@ setActiveShortcuts(initialShortcuts);
 let paneCounter = 0;
 const newPaneId = (): string => `pane-${++paneCounter}`;
 const ROOT_PANE_ID = newPaneId();
+const WORKSPACE_LAYOUT_SAVE_DELAY_MS = 180;
+const MAX_WORKSPACE_LAYOUT_DEPTH = 64;
+const MAX_WORKSPACE_LAYOUT_NODES = 1024;
+
+const parseWorkspaceLayout = (value: unknown): LayoutNode | null => {
+  const seenPaneIds = new Set<string>();
+  let nodeCount = 0;
+  const parse = (candidate: unknown, depth: number): LayoutNode | null => {
+    if (
+      ++nodeCount > MAX_WORKSPACE_LAYOUT_NODES ||
+      depth > MAX_WORKSPACE_LAYOUT_DEPTH ||
+      !candidate ||
+      typeof candidate !== "object" ||
+      Array.isArray(candidate)
+    ) {
+      return null;
+    }
+    const node = candidate as Record<string, unknown>;
+    if (node.kind === "leaf") {
+      const paneId = node.paneId;
+      if (typeof paneId !== "string" || paneId.length === 0 || seenPaneIds.has(paneId)) {
+        return null;
+      }
+      seenPaneIds.add(paneId);
+      return leaf(paneId);
+    }
+    const childrenValue = node.children;
+    const sizesValue = node.sizes;
+    if (
+      node.kind !== "split" ||
+      (node.direction !== "row" && node.direction !== "column") ||
+      !Array.isArray(childrenValue) ||
+      childrenValue.length < 2 ||
+      childrenValue.length > MAX_WORKSPACE_LAYOUT_NODES ||
+      !Array.isArray(sizesValue) ||
+      childrenValue.length !== sizesValue.length
+    ) {
+      return null;
+    }
+    const children: LayoutNode[] = [];
+    for (const child of childrenValue as unknown[]) {
+      const parsed = parse(child, depth + 1);
+      if (!parsed) return null;
+      children.push(parsed);
+    }
+    const sizes: number[] = [];
+    let total = 0;
+    for (const size of sizesValue as unknown[]) {
+      if (typeof size !== "number" || !Number.isFinite(size) || size <= 0) {
+        return null;
+      }
+      total += size;
+      if (!Number.isFinite(total)) return null;
+      sizes.push(size);
+    }
+    return {
+      kind: "split",
+      direction: node.direction,
+      children,
+      sizes: sizes.map((size) => size / total),
+    };
+  };
+  return parse(value, 0);
+};
+
+let workspaceLayoutSaveTimer = 0;
+let pendingWorkspaceLayout: LayoutNode | null = null;
+
+const writeWorkspaceLayout = (layout: LayoutNode) => {
+  try {
+    if (layout.kind === "leaf") {
+      localStorage.removeItem(WORKSPACE_LAYOUT_KEY);
+    } else {
+      localStorage.setItem(WORKSPACE_LAYOUT_KEY, JSON.stringify(layout));
+    }
+  } catch {
+    // The layout still applies for this run when storage is unavailable.
+  }
+};
+
+const flushWorkspaceLayoutSave = () => {
+  window.clearTimeout(workspaceLayoutSaveTimer);
+  workspaceLayoutSaveTimer = 0;
+  const layout = pendingWorkspaceLayout;
+  pendingWorkspaceLayout = null;
+  if (layout) writeWorkspaceLayout(layout);
+};
+
+const persistWorkspaceLayout = (layout: LayoutNode) => {
+  window.clearTimeout(workspaceLayoutSaveTimer);
+  workspaceLayoutSaveTimer = 0;
+  pendingWorkspaceLayout = null;
+  writeWorkspaceLayout(layout);
+};
+
+const scheduleWorkspaceLayoutSave = (layout: LayoutNode) => {
+  pendingWorkspaceLayout = layout;
+  window.clearTimeout(workspaceLayoutSaveTimer);
+  workspaceLayoutSaveTimer = window.setTimeout(
+    flushWorkspaceLayoutSave,
+    WORKSPACE_LAYOUT_SAVE_DELAY_MS,
+  );
+};
+
+const clearWorkspaceLayoutPreference = () => {
+  window.clearTimeout(workspaceLayoutSaveTimer);
+  workspaceLayoutSaveTimer = 0;
+  pendingWorkspaceLayout = null;
+  try {
+    localStorage.removeItem(WORKSPACE_LAYOUT_KEY);
+  } catch {
+    // The preference still resets for this run when storage is unavailable.
+  }
+};
+
+const loadWorkspaceLayout = (fallback: LayoutNode): LayoutNode => {
+  try {
+    const stored = localStorage.getItem(WORKSPACE_LAYOUT_KEY);
+    if (stored) return parseWorkspaceLayout(JSON.parse(stored)) ?? fallback;
+  } catch {
+    // Use one empty pane when storage is unavailable or malformed.
+  }
+  return fallback;
+};
+
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", flushWorkspaceLayoutSave);
+}
+
+const initialLayout = loadWorkspaceLayout(leaf(ROOT_PANE_ID));
+const initialPaneIds = paneIds(initialLayout);
+for (const paneId of initialPaneIds) {
+  const match = /^pane-(\d+)$/.exec(paneId);
+  const storedCounter = match ? Number(match[1]) : 0;
+  if (Number.isSafeInteger(storedCounter)) {
+    paneCounter = Math.max(paneCounter, storedCounter);
+  }
+}
+const initialPanes = initialPaneIds.map((id) => ({ id, activeTabId: null }));
+const initialActivePaneId = initialPaneIds[0] ?? ROOT_PANE_ID;
 
 const patchPane = (panes: Pane[], id: string, patch: Partial<Pane>): Pane[] =>
   panes.map((pane) => (pane.id === id ? { ...pane, ...patch } : pane));
@@ -908,9 +1050,9 @@ export const useStore = create<AppStore>((set, get) => ({
   filerTarget: null,
   senderLibraryVersion: 0,
 
-  panes: [{ id: ROOT_PANE_ID, activeTabId: null }],
-  layout: leaf(ROOT_PANE_ID),
-  activePaneId: ROOT_PANE_ID,
+  panes: initialPanes,
+  layout: initialLayout,
+  activePaneId: initialActivePaneId,
   draggingTabId: null,
   dropTarget: null,
 
@@ -1078,6 +1220,9 @@ export const useStore = create<AppStore>((set, get) => ({
       ),
       closePrompt: closePrompt && closePrompt.length > 0 ? closePrompt : null,
     });
+    if (settled.layout !== current.layout) {
+      persistWorkspaceLayout(settled.layout);
+    }
   },
 
   requestCloseTab(id) {
@@ -1177,6 +1322,9 @@ export const useStore = create<AppStore>((set, get) => ({
       tab.paneId,
     );
     set({ ...settled, tabs: acknowledgeTab(settled.tabs, id) });
+    if (settled.layout !== current.layout) {
+      persistWorkspaceLayout(settled.layout);
+    }
   },
 
   splitPane(paneId, side, tabId) {
@@ -1205,6 +1353,7 @@ export const useStore = create<AppStore>((set, get) => ({
     ];
     if (!tab) {
       set({ layout, panes, activePaneId: newId, activeId: null });
+      persistWorkspaceLayout(layout);
       return newId;
     }
     const settled = settlePane(
@@ -1218,13 +1367,17 @@ export const useStore = create<AppStore>((set, get) => ({
       tab.paneId,
     );
     set({ ...settled, tabs: acknowledgeTab(settled.tabs, tab.info.id) });
+    persistWorkspaceLayout(settled.layout);
     return newId;
   },
 
   resizeLayout(path, index, delta, minSize) {
     const layout = get().layout;
     const resized = resizeSplit(layout, path, index, delta, minSize);
-    if (resized !== layout) set({ layout: resized });
+    if (resized !== layout) {
+      set({ layout: resized });
+      scheduleWorkspaceLayoutSave(resized);
+    }
   },
 
   setTabDrag(draggingTabId, dropTarget = null) {
@@ -1487,6 +1640,7 @@ export const useStore = create<AppStore>((set, get) => ({
       localStorage.removeItem(RIGHT_CLICK_KEY);
       localStorage.removeItem(LANGUAGE_KEY);
       localStorage.removeItem(SHORTCUTS_KEY);
+      clearWorkspaceLayoutPreference();
     } catch {
       // The defaults still apply for this run when storage is unavailable.
     }
