@@ -14,8 +14,9 @@
 - 前端生产构建和类型检查：`bun run build`（执行 `tsc && vite build`）；单独类型检查：`bun run typecheck`。
 - 前端测试：`bun run test`（Vitest，测试文件位于 `src/**/*.test.ts`）。
 - Rust 检查与测试：`cargo check --manifest-path src-tauri/Cargo.toml`；`cargo test --manifest-path src-tauri/Cargo.toml`。
-- Windows x64 NSIS 安装包：`bun run tauri:build -- --bundles nsis`。Tauri 的开发和构建钩子已配置为调用 Bun。
-- 发布前用 `npm run version:set -- <major.minor.patch>` 同步 `package.json` 与 `src-tauri/Cargo.toml` 版本。GitHub Release 工作流还要求配置 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；不要把签名密钥写入仓库。
+- Windows x64 本地 NSIS 安装包：`bun run tauri:build:nsis`；它关闭 updater 签名产物生成，不需要 updater 私钥。安装程序位于 `src-tauri/target/release/bundle/nsis/EdgeTerm_<版本>_x64-setup.exe`；该命令不生成发布工作流创建的 `EdgeTerm_<版本>_x64-portable.zip`。
+- 正式发布通过 GitHub Actions 的 `release.yml` 工作流；需要配置 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。这是 Tauri updater 更新签名，与 Windows Authenticode 签名或 macOS 公证不同；不要把签名密钥写入仓库。
+  发布前用 `npm run version:set -- <major.minor.patch>` 同步 `package.json` 与 `src-tauri/Cargo.toml` 版本。
 
 ## 修改约定
 

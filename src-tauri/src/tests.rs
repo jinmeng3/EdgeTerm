@@ -15,8 +15,9 @@ use crate::model::{
 use crate::session::{join_remote, sort_entries, TransferProgress};
 use crate::ssh_config::{self, SshConfigEntry};
 use crate::store::{
-    is_data_file_path, portable_data_dir_in, save_startup_theme_at, save_window_geometry_at,
-    startup_theme_at, startup_window_at, Store, WindowGeometry,
+    is_data_file_path, portable_data_dir_for_executable, portable_data_dir_in,
+    save_startup_theme_at, save_window_geometry_at, startup_theme_at, startup_window_at, Store,
+    WindowGeometry,
 };
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -1782,6 +1783,24 @@ fn portable_mode_requires_a_data_directory_next_to_the_executable() {
     assert_eq!(portable_data_dir_in(&dir), Some(dir.join("data")));
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn single_file_portable_executable_creates_its_data_directory() {
+    let portable_dir = temp_dir("portable-exe");
+    let portable_exe = portable_dir.join("EdgeTerm_1.0.8_x64-portable.exe");
+    let data_dir = portable_dir.join("data");
+
+    assert_eq!(portable_data_dir_for_executable(&portable_exe), Some(data_dir.clone()));
+    assert!(data_dir.is_dir());
+
+    let installed_dir = temp_dir("installed-exe");
+    let installed_exe = installed_dir.join("edgeterm.exe");
+    assert_eq!(portable_data_dir_for_executable(&installed_exe), None);
+    assert!(!installed_dir.join("data").exists());
+
+    std::fs::remove_dir_all(&portable_dir).ok();
+    std::fs::remove_dir_all(&installed_dir).ok();
 }
 
 #[test]

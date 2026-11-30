@@ -1202,12 +1202,28 @@ fn appearance_path_for(path: &Path) -> PathBuf {
 
 /// A `data` directory next to the executable switches the application into
 /// portable mode (the VS Code convention): every configuration file lives in
-/// that directory, so the whole application travels as one folder.  The
-/// Windows portable zip ships the directory; installers never create one, so
-/// installed copies keep using the OS configuration directory.
+/// that directory, so the whole application travels as one folder. The
+/// Windows portable ZIP includes the directory; a single-file executable with
+/// a `-portable` filename suffix creates it on first launch. Installers never
+/// create it, so installed copies keep using the OS configuration directory.
 pub fn portable_data_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    portable_data_dir_in(exe.parent()?)
+    portable_data_dir_for_executable(&exe)
+}
+
+pub(crate) fn portable_data_dir_for_executable(exe: &Path) -> Option<PathBuf> {
+    let exe_dir = exe.parent()?;
+    let is_single_file_portable = exe
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.to_ascii_lowercase().ends_with("-portable"));
+    if is_single_file_portable {
+        let dir = exe_dir.join("data");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    } else {
+        portable_data_dir_in(exe_dir)
+    }
 }
 
 pub(crate) fn portable_data_dir_in(exe_dir: &Path) -> Option<PathBuf> {

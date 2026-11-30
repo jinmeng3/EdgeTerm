@@ -2,6 +2,9 @@ name: Release
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]*'
 
 permissions:
   contents: write
@@ -48,21 +51,77 @@ jobs:
         id: version
         shell: bash
         run: |
-          app_version="$(node -p "require('./package.json').version")"
-          cargo_version="$(awk -F '"' '/^\[package\]/{in_package=1; next} in_package && /^version = /{print $2; exit}' src-tauri/Cargo.toml)"
+          app_version="$(node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
 
-          if [[ -z "$app_version" || -z "$cargo_version" ]]; then
-            echo "Unable to read the application version." >&2
-            exit 1
-          fi
+          const packageJson = JSON.parse(readFileSync('package.json', 'utf8'));
+          const packageLock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+          const cargoManifest = readFileSync('src-tauri/Cargo.toml', 'utf8');
+          const cargoLock = readFileSync('src-tauri/Cargo.lock', 'utf8');
+          const cargoManifestVersion = (() => {
+            let inPackage = false;
+            for (const line of cargoManifest.split(/\r?\n/)) {
+              if (line.trimStart().startsWith('[')) {
+                inPackage = line.trim() === '[package]';
+              } else if (inPackage) {
+                const match = line.match(/^\s*version\s*=\s*"([^"]+)"/);
+                if (match) return match[1];
+              }
+            }
+            return undefined;
+          })();
+          const cargoLockVersions = [];
+          let packageName;
+          let packageVersion;
+          const recordPackage = () => {
+            if (packageName === 'edgeterm' && packageVersion) cargoLockVersions.push(packageVersion);
+          };
+          for (const line of cargoLock.split(/\r?\n/)) {
+            if (line.trim() === '[[package]]') {
+              recordPackage();
+              packageName = undefined;
+              packageVersion = undefined;
+              continue;
+            }
+            const nameMatch = line.match(/^name\s*=\s*"([^"]+)"\s*$/);
+            const versionMatch = line.match(/^version\s*=\s*"([^"]+)"\s*$/);
+            if (nameMatch) packageName = nameMatch[1];
+            if (versionMatch) packageVersion = versionMatch[1];
+          }
+          recordPackage();
 
-          if [[ "$app_version" != "$cargo_version" ]]; then
-            echo "Version mismatch: package.json=$app_version, src-tauri/Cargo.toml=$cargo_version" >&2
-            echo "Run: npm run version:set -- <major.minor.patch>" >&2
-            exit 1
-          fi
+          const versions = [
+            ['package.json', packageJson.version],
+            ['package-lock.json', packageLock.version],
+            ['package-lock.json packages[""].version', packageLock.packages?.['']?.version],
+            ['src-tauri/Cargo.toml', cargoManifestVersion],
+            ['src-tauri/Cargo.lock edgeterm package', cargoLockVersions.length === 1 ? cargoLockVersions[0] : undefined],
+          ];
+          const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+          if (versions.some(([, version]) => typeof version !== 'string')) {
+            console.error('Unable to read every application version from the package manifests and lockfiles.');
+            process.exit(1);
+          }
+          if (!semver.test(versions[0][1])) {
+            console.error(`Invalid application version ${versions[0][1]}; expected major.minor.patch.`);
+            process.exit(1);
+          }
+          const mismatch = versions.find(([, version]) => version !== versions[0][1]);
+          if (mismatch) {
+            console.error(`Version mismatch: ${versions[0][0]}=${versions[0][1]}, ${mismatch[0]}=${mismatch[1]}`);
+            process.exit(1);
+          }
+          process.stdout.write(versions[0][1]);
+          NODE
+          )"
+ 
+          echo "Validated version ${app_version} across manifests and lockfiles."
 
           tag_name="v${app_version}"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF" != "refs/tags/${tag_name}" ]]; then
+            echo "Triggered tag ${GITHUB_REF} does not match package version ${app_version} (${tag_name})." >&2
+            exit 1
+          fi
 
           if git rev-parse --verify --quiet "refs/tags/${tag_name}^{commit}" >/dev/null; then
             tagged_commit="$(git rev-parse "refs/tags/${tag_name}^{commit}")"
@@ -116,7 +175,7 @@ jobs:
             fi
             echo "The application checks this release for signed updates automatically. Download the installer matching your operating system and CPU architecture for a manual installation."
             echo
-            echo "No installation needed: the Windows portable zip runs from any folder and keeps all configuration in the \`data\` directory beside the executable; the Linux AppImages run in place as well."
+            echo "No installation needed: the Windows portable ZIP and single-file portable EXE run directly. The EXE creates an adjacent data directory on first launch to keep its configuration portable; Linux AppImages run in place as well."
           } > release-notes.md
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
@@ -252,7 +311,7 @@ jobs:
           uploadWorkflowArtifacts: true
           workflowArtifactNamePattern: "EdgeTerm-[version]-[platform]-[arch]-[bundle]"
 
-      - name: Package and upload Windows portable zip
+      - name: Package and upload Windows portable assets
         if: matrix.platform == 'windows-2022'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -262,16 +321,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          # The NSIS bundle and the portable zip carry the same executable
-          # (the frontend is embedded in it). The shipped data directory is
-          # what switches the application into portable mode: configuration
-          # is written there instead of %APPDATA% (see portable_data_dir in
-          # src-tauri/src/store.rs), and the updater opens the release page
-          # instead of running the installer.
+          # The NSIS bundle, portable zip and portable exe carry the same
+          # executable (the frontend is embedded in it). The zip includes its
+          # data directory; the single-file exe creates one on first launch.
+          # This is what switches portable copies away from %APPDATA%.
           staging=portable-staging
           rm -rf "$staging"
           mkdir -p "$staging/data"
           cp src-tauri/target/release/edgeterm.exe "$staging/EdgeTerm.exe"
+          portable_exe="EdgeTerm_${APP_VERSION}_x64-portable.exe"
+          cp src-tauri/target/release/edgeterm.exe "$portable_exe"
 
           {
             echo "EdgeTerm ${APP_VERSION} portable (Windows x64)"
@@ -299,6 +358,7 @@ jobs:
           zip_name="EdgeTerm_${APP_VERSION}_x64-portable.zip"
           (cd "$staging" && 7z a -tzip "../$zip_name" EdgeTerm.exe README.txt data)
           gh release upload "$TAG_NAME" "$zip_name" --clobber
+          gh release upload "$TAG_NAME" "$portable_exe" --clobber
 
       - name: Keep Windows portable zip as workflow artifact
         if: matrix.platform == 'windows-2022'
@@ -306,6 +366,13 @@ jobs:
         with:
           name: EdgeTerm-${{ needs.prepare.outputs.app_version }}-windows-x86_64-portable
           path: EdgeTerm_${{ needs.prepare.outputs.app_version }}_x64-portable.zip
+          if-no-files-found: error
+      - name: Keep Windows portable executable as workflow artifact
+        if: matrix.platform == 'windows-2022'
+        uses: actions/upload-artifact@v7
+        with:
+          name: EdgeTerm-${{ needs.prepare.outputs.app_version }}-windows-x86_64-portable-exe
+          path: EdgeTerm_${{ needs.prepare.outputs.app_version }}_x64-portable.exe
           if-no-files-found: error
 
   release:
@@ -409,6 +476,7 @@ jobs:
             "EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
             "EdgeTerm_${APP_VERSION}_x64-setup.exe"
             "EdgeTerm_${APP_VERSION}_x64-portable.zip"
+            "EdgeTerm_${APP_VERSION}_x64-portable.exe"
             "EdgeTerm_${APP_VERSION}_amd64.AppImage"
             "EdgeTerm_${APP_VERSION}_aarch64.AppImage"
             "EdgeTerm_${APP_VERSION}_amd64.deb"
@@ -469,6 +537,7 @@ jobs:
             "EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
             "EdgeTerm_${APP_VERSION}_x64-setup.exe"
             "EdgeTerm_${APP_VERSION}_x64-portable.zip"
+            "EdgeTerm_${APP_VERSION}_x64-portable.exe"
             "EdgeTerm_${APP_VERSION}_amd64.AppImage"
             "EdgeTerm_${APP_VERSION}_aarch64.AppImage"
             "EdgeTerm_${APP_VERSION}_amd64.deb"
