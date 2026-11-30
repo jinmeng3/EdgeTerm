@@ -1,9 +1,9 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { relaunch } from "@tauri-apps/plugin-process";
+import { exit, relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { portableMode } from "./api";
+import { checkPortableUpdate, installPortableUpdate, portableMode, portableUpdaterSupported } from "./api";
 
 const RELEASES_URL = "https://github.com/jinmeng3/EdgeTerm/releases/latest";
 
@@ -15,8 +15,9 @@ export type UpdaterState =
       phase: "available";
       currentVersion: string;
       version: string;
-      body?: string;
-      date?: string;
+      body?: string | null;
+      date?: string | null;
+      signedPortable?: boolean;
     }
   | {
       phase: "downloading";
@@ -35,6 +36,9 @@ function errorMessage(error: unknown): string {
 export function useUpdater() {
   const [appVersion, setAppVersion] = useState("");
   const [portable, setPortable] = useState(false);
+  const [portableUpdater, setPortableUpdater] = useState(false);
+  const updaterModeRef = useRef({ portable: false, portableUpdater: false });
+  const updaterModeReadyRef = useRef<Promise<void>>(Promise.resolve());
   const [state, setState] = useState<UpdaterState>({ phase: "idle" });
   const updateRef = useRef<Update | null>(null);
   const checkPromiseRef = useRef<Promise<void> | null>(null);
@@ -42,7 +46,22 @@ export function useUpdater() {
 
   useEffect(() => {
     void getVersion().then(setAppVersion).catch(console.error);
-    void portableMode().then(setPortable).catch(console.error);
+    const modeReady = Promise.all([portableMode(), portableUpdaterSupported()])
+      .then(([isPortable, isPortableUpdaterSupported]) => {
+        updaterModeRef.current = {
+          portable: isPortable,
+          portableUpdater: isPortableUpdaterSupported,
+        };
+        setPortable(isPortable);
+        setPortableUpdater(isPortableUpdaterSupported);
+      })
+      .catch((error: unknown) => {
+        console.error("Could not determine updater mode", error);
+        updaterModeRef.current = { portable: true, portableUpdater: false };
+        setPortable(true);
+        setPortableUpdater(false);
+      });
+    updaterModeReadyRef.current = modeReady;
   }, []);
 
   const checkForUpdates = useCallback((showResult = true): Promise<void> => {
@@ -55,6 +74,17 @@ export function useUpdater() {
 
     const request = (async () => {
       try {
+        await updaterModeReadyRef.current;
+        const mode = updaterModeRef.current;
+        if (mode.portable && mode.portableUpdater) {
+          const update = await checkPortableUpdate();
+          if (update) {
+            setState({ phase: "available", ...update, signedPortable: true });
+          } else if (showCheckResultRef.current) {
+            setState({ phase: "up-to-date" });
+          }
+          return;
+        }
         const update = await check({ timeout: 20_000 });
         if (update) {
           if (updateRef.current) await updateRef.current.close();
@@ -85,6 +115,7 @@ export function useUpdater() {
     return request;
   }, []);
 
+
   useEffect(() => {
     if (import.meta.env.DEV) return;
     const timer = window.setTimeout(() => {
@@ -109,12 +140,26 @@ export function useUpdater() {
   }, [state.phase]);
 
   const installUpdate = useCallback(async () => {
-    const update = updateRef.current;
-    if (!update) return;
+    if (portable && portableUpdater && state.phase === "available" && state.signedPortable) {
+      let downloaded = 0;
+      let total: number | undefined;
+      setState({ phase: "downloading", version: state.version, downloaded });
+      try {
+        await installPortableUpdate(state.version, (progress) => {
+          downloaded = progress.downloaded;
+          total = progress.contentLength ?? undefined;
+          setState({ phase: "downloading", version: state.version, downloaded, total });
+        });
+        setState({ phase: "installing", version: state.version });
+        await exit(0);
+      } catch (error) {
+        setState({ phase: "error", message: errorMessage(error) });
+      }
+      return;
+    }
 
+    const update = updateRef.current;
     if (portable) {
-      // A portable copy must not run the NSIS installer the updater target
-      // points at — that would silently turn it into an installed copy.
       try {
         await openUrl(RELEASES_URL);
       } catch (error) {
@@ -123,37 +168,24 @@ export function useUpdater() {
       }
       updateRef.current = null;
       setState({ phase: "idle" });
-      void update.close().catch(() => undefined);
+      if (update) void update.close().catch(() => undefined);
       return;
     }
+    if (!update) return;
 
     let downloaded = 0;
     let total: number | undefined;
     let lastRenderedAt = 0;
-    setState({
-      phase: "downloading",
-      version: update.version,
-      downloaded,
-      total,
-    });
+    setState({ phase: "downloading", version: update.version, downloaded, total });
 
     try {
       await update.downloadAndInstall((event) => {
-        if (event.event === "Started") {
-          total = event.data.contentLength;
-        } else if (event.event === "Progress") {
-          downloaded += event.data.chunkLength;
-        }
-
+        if (event.event === "Started") total = event.data.contentLength;
+        else if (event.event === "Progress") downloaded += event.data.chunkLength;
         const now = Date.now();
         if (event.event !== "Progress" || now - lastRenderedAt >= 80) {
           lastRenderedAt = now;
-          setState({
-            phase: "downloading",
-            version: update.version,
-            downloaded,
-            total,
-          });
+          setState({ phase: "downloading", version: update.version, downloaded, total });
         }
       });
       setState({ phase: "installing", version: update.version });
@@ -163,7 +195,7 @@ export function useUpdater() {
       await update.close().catch(() => undefined);
       setState({ phase: "error", message: errorMessage(error) });
     }
-  }, [portable]);
+  }, [portable, portableUpdater, state]);
 
   return {
     appVersion,

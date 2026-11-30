@@ -4,6 +4,8 @@ mod file_promise;
 mod fonts;
 mod fs_local;
 mod model;
+mod portable_update;
+mod portable_signature;
 // Unix test builds compile it too: the detection is pure, and no CI job
 // runs the Rust tests on Linux.
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -297,8 +299,46 @@ fn install_menu(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn cleanup_portable_update_helper() {
+    let Some(path) = std::env::var_os("EDGETERM_UPDATE_HELPER_PATH") else {
+        return;
+    };
+    std::env::remove_var("EDGETERM_UPDATE_HELPER_PATH");
+
+    let path = std::path::PathBuf::from(path);
+    let Ok(temp_dir) = std::env::temp_dir().canonicalize() else {
+        return;
+    };
+    let Some(parent) = path.parent().and_then(|parent| parent.canonicalize().ok()) else {
+        return;
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    if parent != temp_dir
+        || !name.starts_with("EdgeTermUpdateHelper-")
+        || path.extension() != Some(std::ffi::OsStr::new("exe"))
+    {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        for _ in 0..100 {
+            match std::fs::remove_file(&path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    cleanup_portable_update_helper();
+
     // In portable mode the WebView2 profile must travel with the data
     // directory as well — localStorage holds the frontend preferences.  The
     // WebView2 loader reads this variable and it takes precedence over the
@@ -445,6 +485,9 @@ pub fn run() {
             commands::stop_remote_edits,
             commands::list_serial_ports,
             commands::portable_mode,
+            portable_update::portable_updater_supported,
+            portable_update::check_portable_update,
+            portable_update::install_portable_update,
             commands::set_startup_theme,
             commands::show_main_window,
             commands::finish_main_window,

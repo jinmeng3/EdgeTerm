@@ -64,6 +64,7 @@
       "endpoints": [
         "https://github.com/jinmeng3/EdgeTerm/releases/latest/download/latest.json"
       ],
+      "requireSignedVersion": true,
       "windows": {
         "installMode": "passive"
       }

@@ -610,6 +610,8 @@ const zhCN: Record<string, string> = {
   "Downloading EdgeTerm {version}…": "正在下载 EdgeTerm {version}…",
   "EdgeTerm Is Up to Date": "EdgeTerm 已是最新版本",
   "EdgeTerm will download the signed update, install it, and restart. Active terminal connections will be closed.": "EdgeTerm 将下载已签名的更新、完成安装并重启。当前终端连接会断开。",
+  "A signed portable ZIP will be downloaded. EdgeTerm will close, then restart after only the app executable is replaced; your data folder is preserved.": "将下载已签名的便携 ZIP。EdgeTerm 将关闭，并在仅替换应用程序可执行文件后重新启动；数据文件夹会保留。",
+  "Download Signed Update": "下载已签名的更新",
   "Installed:": "已安装：",
   "Installing EdgeTerm {version} and restarting…": "正在安装 EdgeTerm {version} 并重启…",
   "Later": "稍后",

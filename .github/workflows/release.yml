@@ -319,9 +319,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
           TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
+
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --release --bin portable_update_helper
 
           # The NSIS bundle, portable zip and portable exe carry the same
           # executable (the frontend is embedded in it). The zip includes its
@@ -331,6 +335,7 @@ jobs:
           rm -rf "$staging"
           mkdir -p "$staging/data"
           cp src-tauri/target/release/edgeterm.exe "$staging/EdgeTerm.exe"
+          cp src-tauri/target/release/portable_update_helper.exe "$staging/portable_update_helper.exe"
           portable_exe="EdgeTerm_${APP_VERSION}_x64-portable.exe"
           cp src-tauri/target/release/edgeterm.exe "$portable_exe"
 
@@ -352,14 +357,15 @@ jobs:
             echo "- Saved passwords are encrypted with a machine-bound key, so"
             echo "  they do not decrypt on another machine; sessions and settings"
             echo "  travel fine."
-            echo "- Updates are not installed in place: when a new version is"
-            echo "  available, EdgeTerm opens the release download page and you"
-            echo "  replace this folder with the new portable zip."
+            echo "- Signed online updates download and verify a portable update."
+            echo "  After EdgeTerm exits, only EdgeTerm.exe is replaced; the adjacent"
+            echo "  data folder and its configuration are preserved."
           } > "$staging/README.txt"
 
           zip_name="EdgeTerm_${APP_VERSION}_x64-portable.zip"
-          (cd "$staging" && 7z a -tzip "../$zip_name" EdgeTerm.exe README.txt data)
-          gh release upload "$TAG_NAME" "$zip_name" --clobber
+          (cd "$staging" && 7z a -tzip "../$zip_name" EdgeTerm.exe portable_update_helper.exe README.txt data)
+          npx --no-install tauri signer sign --app-version "$APP_VERSION" "$zip_name"
+          gh release upload "$TAG_NAME" "$zip_name" "${zip_name}.sig" --clobber
           gh release upload "$TAG_NAME" "$portable_exe" --clobber
 
       - name: Keep Windows portable zip as workflow artifact
@@ -386,6 +392,10 @@ jobs:
     timeout-minutes: 15
 
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
       - name: Generate updater manifest
         env:
           GH_TOKEN: ${{ github.token }}
@@ -410,12 +420,25 @@ jobs:
             --pattern '*.sig' \
             --dir release-check/signatures \
             --clobber
+          portable_zip="EdgeTerm_${APP_VERSION}_x64-portable.zip"
+          gh release download "$TAG_NAME" \
+            --pattern "$portable_zip" \
+            --dir release-check \
+            --clobber
+          public_key="$(jq -er '.plugins.updater.pubkey' src-tauri/tauri.conf.json)"
+          cargo run --quiet --locked --release \
+            --manifest-path scripts/portable-signature-verifier/Cargo.toml \
+            -- "$public_key" \
+            "release-check/$portable_zip" \
+            "release-check/signatures/$portable_zip.sig" \
+            "$APP_VERSION"
 
           updater_targets=(
             "darwin-aarch64=EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
             "darwin-aarch64-app=EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
             "windows-x86_64=EdgeTerm_${APP_VERSION}_x64-setup.exe"
             "windows-x86_64-nsis=EdgeTerm_${APP_VERSION}_x64-setup.exe"
+            "windows-x86_64-portable=EdgeTerm_${APP_VERSION}_x64-portable.zip"
             "linux-x86_64=EdgeTerm_${APP_VERSION}_amd64.AppImage"
             "linux-x86_64-appimage=EdgeTerm_${APP_VERSION}_amd64.AppImage"
             "linux-x86_64-deb=EdgeTerm_${APP_VERSION}_amd64.deb"
@@ -621,6 +644,8 @@ jobs:
             "EdgeTerm_${APP_VERSION}_x64-setup.exe"
           verify_update windows-x86_64-nsis \
             "EdgeTerm_${APP_VERSION}_x64-setup.exe"
+          verify_update windows-x86_64-portable \
+            "EdgeTerm_${APP_VERSION}_x64-portable.zip"
           verify_update linux-x86_64 \
             "EdgeTerm_${APP_VERSION}_amd64.AppImage"
           verify_update linux-x86_64-appimage \

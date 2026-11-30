@@ -82,9 +82,11 @@ export function UpdateDialog({
                 </div>
               )}
               <span className="update-hint">
-                {portable
-                  ? t("This is a portable copy, so the update is not installed in place. The download page opens in your browser; replace this copy with the new portable archive.")
-                  : t("EdgeTerm will download the signed update, install it, and restart. Active terminal connections will be closed.")}
+                {state.signedPortable
+                  ? t("A signed portable ZIP will be downloaded. EdgeTerm will close, then restart after only the app executable is replaced; your data folder is preserved.")
+                  : portable
+                    ? t("This is a portable copy, so the update is not installed in place. The download page opens in your browser; replace this copy with the new portable archive.")
+                    : t("EdgeTerm will download the signed update, install it, and restart. Active terminal connections will be closed.")}
               </span>
             </>
           )}
@@ -137,7 +139,7 @@ export function UpdateDialog({
             )}
             {state.phase === "available" && (
               <button className="btn is-primary" onClick={onInstall}>
-                {portable ? t("Open Download Page") : t("Download and Install")}
+                {state.phase === "available" && state.signedPortable ? t("Download Signed Update") : portable ? t("Open Download Page") : t("Download and Install")}
               </button>
             )}
           </div>

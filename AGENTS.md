@@ -17,6 +17,10 @@
 - Windows x64 本地 NSIS 安装包：`bun run tauri:build:nsis`；它关闭 updater 签名产物生成，不需要 updater 私钥。安装程序位于 `src-tauri/target/release/bundle/nsis/EdgeTerm_<版本>_x64-setup.exe`；该命令不生成发布工作流创建的 `EdgeTerm_<版本>_x64-portable.zip`。
 - 正式发布通过 GitHub Actions 的 `release.yml` 工作流；需要配置 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。这是 Tauri updater 更新签名，与 Windows Authenticode 签名或 macOS 公证不同；不要把签名密钥写入仓库。
   发布前用 `npm run version:set -- <major.minor.patch>` 同步 `package.json` 与 `src-tauri/Cargo.toml` 版本。
+- `bun run tauri:build:nsis`：仅用于明确要求的本地 Windows x64 NSIS 单包；产物位于 `src-tauri/target/release/bundle/nsis/`，不包含发布流程生成的 portable ZIP。
+- 统一发布打包使用 GitHub Actions 的 `.github/workflows/release.yml`。先运行 `npm run version:set -- <major.minor.patch>` 同步版本，再推送 `v<version>` 标签或手动触发 `workflow_dispatch`；工作流会创建或复用对应 Draft，失败后可重跑。
+- `release.yml` 构建 Linux x64/ARM64（AppImage、deb、rpm）、Windows x64（NSIS、portable ZIP/EXE）及 macOS Apple Silicon（app、dmg）；验证更新签名和发布资产后自动将 Release 发布为 Latest。
+- 发布前需配置 GitHub repository secrets `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`；不要提交密钥。它们用于 Tauri updater 签名，不等同于 Authenticode 签名或 macOS 公证。
 
 ## 修改约定
 
@@ -32,3 +36,4 @@
 - 前端改动至少运行 `bun run build`；状态、协议或 IPC 改动同时运行受影响的 Vitest 测试，Rust 改动运行相关 Cargo 检查或测试。
 - 打包改动使用对应平台的 Tauri bundle 命令。未配置 updater 私钥时，NSIS 安装包可能已生成，但 Tauri 会因无法生成 updater 签名文件而以错误退出；发布构建必须提供签名密钥。
 - `package.json` 未定义独立 lint 或格式化脚本；保持周边文件的格式与命名风格。
+- 统一打包以 `.github/workflows/release.yml` 完整 CI 成功为准：全平台构建、updater 签名及发布资产校验通过后，工作流会将 Release 发布为 Latest。

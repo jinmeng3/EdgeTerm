@@ -641,10 +641,36 @@ export const showPointer = (): Promise<void> => invoke("show_pointer");
 /**
  * Whether this copy runs in portable mode: a `data` directory next to the
  * executable holds all configuration (the Windows portable zip ships one).
- * Portable copies must not install updates in place; the updater opens the
- * release download page instead.
+ * On Windows, portable updates use a signed ZIP and replace only the executable,
+ * preserving the data directory. Other portable platforms use the release page.
  */
 export const portableMode = (): Promise<boolean> => invoke("portable_mode");
+export interface PortableUpdateInfo {
+  version: string;
+  currentVersion: string;
+  body: string | null;
+  date: string | null;
+}
+
+export interface PortableUpdateProgress {
+  downloaded: number;
+  contentLength: number | null;
+}
+
+export const portableUpdaterSupported = (): Promise<boolean> =>
+  invoke<boolean>("portable_updater_supported");
+
+export const checkPortableUpdate = (): Promise<PortableUpdateInfo | null> =>
+  invoke<PortableUpdateInfo | null>("check_portable_update");
+
+export const installPortableUpdate = async (
+  version: string,
+  onProgress: (progress: PortableUpdateProgress) => void,
+): Promise<void> => {
+  const channel = new Channel<PortableUpdateProgress>();
+  channel.onmessage = onProgress;
+  await invoke<void>("install_portable_update", { version, onProgress: channel });
+};
 
 // --- encoding helpers -------------------------------------------------------
 
