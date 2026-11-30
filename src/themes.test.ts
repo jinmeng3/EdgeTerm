@@ -59,6 +59,7 @@ describe("every theme", () => {
       expect(SEMANTIC_BANDS[mode].error, mode).toMatch(/^#[0-9a-f]{6}$/);
     }
   });
+
   it("colors prompted shell command arguments", () => {
     setSemanticColorTheme("dark");
     const rangeColor = (input: string, token: string) => {
@@ -119,4 +120,11 @@ describe("every theme", () => {
     expect(statusColor("13:00 GMT")).toBe(SEMANTIC_PALETTES.dark.green);
   });
 
+  it("recognizes Linux help and Ubuntu MOTD structures", () => {
+    setSemanticColorTheme("dark");
+    expect(semanticLine("usage: conda [-h] [-v] [-V] COMMAND ...").ranges.length).toBeGreaterThan(0);
+    expect(semanticLine("options:").ranges.some((range) => range.color)).toBe(true);
+    expect(semanticLine("Welcome to Ubuntu 22.04.5 LTS").ranges.length).toBeGreaterThan(0);
+    expect(semanticLine("Last login: Sun Nov 29 22:28:04").ranges.length).toBeGreaterThan(0);
+  });
 });

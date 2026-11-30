@@ -24,7 +24,11 @@ export function isSshTransport(kind: SessionKind): boolean {
  * styles.css plus an entry in the xterm, search and semantic palettes; the
  * serialX pair is ported from that project's own workbench design system.
  */
-export type ThemeMode = "dark" | "light" | "serialx-dark" | "serialx-light";
+export type ThemeMode =
+  | "dark"
+  | "light"
+  | "serialx-dark"
+  | "serialx-light";
 
 /** Menu labels, in the order View → Theme lists them. */
 export const THEME_LABELS: Record<ThemeMode, string> = {
@@ -298,7 +302,7 @@ export interface SshImportSummary {
   warnings: string[];
 }
 
-/** Colours used for session dots, mirroring WindTerm's per-session markers. */
+/** Colours used for session dots. */
 export const SESSION_COLORS = [
   "#4ea1f3",
   "#3fb950",

@@ -341,8 +341,6 @@ const LIGHT_FIND_COLORS: FindColors = {
 const FIND_COLORS: Record<ThemeMode, FindColors> = {
   dark: DARK_FIND_COLORS,
   light: LIGHT_FIND_COLORS,
-  // The amber wash reads the same on serialX's two canvases; only the dark
-  // one is deep enough to need its own range shade.
   "serialx-dark": { ...DARK_FIND_COLORS, scope: "#1b1e25" },
   "serialx-light": LIGHT_FIND_COLORS,
 };
@@ -381,7 +379,7 @@ interface InputAnchor {
 }
 
 /**
- * Owns one xterm.js instance plus the WindTerm-style gutter that runs down the
+ * Owns one xterm.js instance plus a gutter that runs down the
  * left edge showing a timestamp and line number for every row.
  *
  * The gutter is plain DOM updated on xterm's render tick rather than React
@@ -622,14 +620,13 @@ export class TerminalController {
       else if (marker === "D" || marker === "A") this.finishCommand();
       return marker === "A" || marker === "B" || marker === "C" || marker === "D";
     });
-    // A shell's `clear` restarts the line numbering and drops the scrollback,
-    // the way WindTerm does. It is ED 2 paired with ncurses 6's ED 3 — after
-    // it on Linux (`\e[H\e[2J\e[3J`), before it on macOS (`\e[3J\e[H\e[2J`) —
-    // and that pairing is the whole signal: a bare ED 2 belongs to a
-    // full-screen program painting in the normal buffer (Linux top, anything
-    // under a TERM without smcup), and wiping the buffer for it threw away
-    // the session's history the moment top started (issue #43). Those erases
-    // push the screen into the scrollback instead, as PuTTY does, so nothing
+    // A shell's `clear` restarts the line numbering and drops the scrollback.
+    // It is ED 2 paired with ncurses 6's ED 3 — after it on Linux
+    // (`\e[H\e[2J\e[3J`), before it on macOS (`\e[3J\e[H\e[2J`) — and that
+    // pairing is the whole signal: a bare ED 2 belongs to a full-screen program
+    // painting in the normal buffer (Linux top, anything under a TERM without
+    // smcup), and wiping the buffer for it threw away the session's history.
+    // Those erases push the screen into the scrollback instead, as PuTTY does, so nothing
     // that was on screen is ever lost.
     //
     // Both run right here, while the sequence is being parsed and before
@@ -1634,8 +1631,8 @@ export class TerminalController {
     this.themeMode = theme;
     setSemanticColorTheme(theme);
     this.term.options.theme = XTERM_THEMES[theme];
-    // The cells hold the previous palette's colors (and, between WindTerm and
-    // serialX, the other engine's spans).
+    // Existing cells keep their previous palette colors until recoloring;
+    // semantic spans are also refreshed across theme changes.
     this.recolorAll();
     this.finder.setColors(FIND_COLORS[theme]);
     if (this.term.rows > 0) this.term.refresh(0, this.term.rows - 1);
@@ -2366,12 +2363,12 @@ export class TerminalController {
   }
 
   /**
-   * WindTerm-style semantic coloring for output that did not set its own ANSI
-   * colors, painted into the buffer cells (see semanticPaint.ts) so a row
-   * keeps its colors into the scrollback, through trimming and reflow, on
-   * either renderer (issue #80). `paintRecords` holds each row's signature
-   * and cursor state, keyed by xterm's line object, so a row is only read
-   * again once its text, paint or cursor state has changed.
+   * Semantic coloring for output that did not set its own ANSI colors,
+   * painted into the buffer cells (see semanticPaint.ts) so a row keeps
+   * its colors into the scrollback, through trimming and reflow, on either
+   * renderer (issue #80). `paintRecords` holds each row's signature and
+   * cursor state, keyed by xterm's line object, so a row is only read again
+   * once its text, paint or cursor state has changed.
    *
    * This pass covers the viewport and runs from the write, scroll and render
    * hooks, each timed before the paint it affects; an idle screen costs one
