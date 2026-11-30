@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { useEffect, useRef, useState } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 interface Props {
   title: string;
@@ -22,6 +23,7 @@ export function GroupNameDialog({
   onCancel,
 }: Props) {
   const t = useT();
+  useModalFocus();
   const inputRef = useRef<HTMLInputElement>(null);
   const [name, setName] = useState(initialName);
   const [error, setError] = useState<string | null>(null);

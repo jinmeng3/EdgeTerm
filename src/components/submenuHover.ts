@@ -109,6 +109,10 @@ export interface SubmenuHover {
     onMouseEnter: () => void;
     onMouseLeave: (event: ReactMouseEvent<HTMLElement>) => void;
   };
+  /** Open a submenu from keyboard navigation and discard pointer grace. */
+  open(key: string): void;
+  /** Close a submenu and its descendants, returning to its parent level. */
+  close(key: string): void;
   /** Handlers for the menu's root element. */
   rootProps: { onMouseMove: (event: ReactMouseEvent<HTMLElement>) => void };
 }
@@ -139,6 +143,14 @@ export function useSubmenuHover(): SubmenuHover {
   };
 
   return {
+    open: (key) => {
+      grace.current = null;
+      setOpen(key);
+    },
+    close: (key) => {
+      grace.current = null;
+      setOpen(parentKey(key));
+    },
     isOpen: (key) => within(key, open),
     entryProps: (key) => ({
       onMouseEnter: () => {

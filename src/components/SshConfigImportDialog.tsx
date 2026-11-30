@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import * as api from "../api";
 import { useT } from "../i18n";
@@ -35,6 +36,7 @@ function authLabel(entry: SshConfigEntry): string {
  */
 export function SshConfigImportDialog({ preview, onClose }: Props) {
   const t = useT();
+  useModalFocus();
   const groups = useStore((s) => s.groups);
   const loadProfiles = useStore((s) => s.loadProfiles);
   const dialogRef = useRef<HTMLDivElement>(null);

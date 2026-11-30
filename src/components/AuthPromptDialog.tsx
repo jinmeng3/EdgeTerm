@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import * as api from "../api";
 import type { AuthPrompt } from "../types";
@@ -24,6 +25,7 @@ interface Props {
  */
 export function AuthPromptDialog({ prompt, onDone }: Props) {
   const t = useT();
+  useModalFocus();
   const dialogRef = useRef<HTMLFormElement>(null);
   const firstField = useRef<HTMLInputElement>(null);
   const [answers, setAnswers] = useState<string[]>(() =>

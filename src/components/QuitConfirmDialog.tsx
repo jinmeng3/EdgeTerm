@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { useEffect, useRef } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import { tabTitle, useStore } from "../store";
 
@@ -17,6 +18,7 @@ const LISTED_SESSIONS = 4;
  */
 export function QuitConfirmDialog({ onConfirm, onCancel }: Props) {
   const t = useT();
+  useModalFocus();
   const confirmRef = useRef<HTMLButtonElement>(null);
   const tabs = useStore((s) => s.tabs);
   const live = tabs.filter(
@@ -54,6 +56,7 @@ export function QuitConfirmDialog({ onConfirm, onCancel }: Props) {
       <div
         className="dialog confirm-dialog"
         role="alertdialog"
+        aria-modal="true"
         aria-labelledby="quit-app-title"
         onMouseDown={(event) => event.stopPropagation()}
       >

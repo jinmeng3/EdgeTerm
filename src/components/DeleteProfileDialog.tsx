@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { useEffect, useRef } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import type { SessionProfile } from "../types";
 
@@ -27,6 +28,7 @@ export function DeleteProfileDialog({
   onCancel,
 }: Props) {
   const t = useT();
+  useModalFocus();
   const confirmRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -64,6 +66,7 @@ export function DeleteProfileDialog({
       <div
         className="dialog confirm-dialog"
         role="alertdialog"
+        aria-modal="true"
         aria-labelledby="delete-profile-title"
         onMouseDown={(event) => event.stopPropagation()}
       >

@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { useEffect, useRef, useState } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import { IS_MAC } from "../platform";
 import {
@@ -33,6 +34,7 @@ const FIXED_SHORTCUTS: { keys: string; label: string }[] = IS_MAC
  */
 export function ShortcutsDialog({ bindings, onApply, onClose }: Props) {
   const t = useT();
+  useModalFocus();
   const fixedShortcuts = FIXED_SHORTCUTS.map((shortcut) => ({
     ...shortcut,
     label: t(shortcut.label),
@@ -122,6 +124,9 @@ export function ShortcutsDialog({ bindings, onApply, onClose }: Props) {
       <form
         ref={dialogRef}
         className="dialog shortcuts-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="shortcuts-dialog-title"
         onMouseDown={(event) => event.stopPropagation()}
         onAnimationEnd={endDialogAttention}
         onSubmit={(event) => {
@@ -129,7 +134,7 @@ export function ShortcutsDialog({ bindings, onApply, onClose }: Props) {
           onApply(draft);
         }}
       >
-        <div className="dialog-header">{t("Keyboard Shortcuts")}</div>
+        <div className="dialog-header" id="shortcuts-dialog-title">{t("Keyboard Shortcuts")}</div>
         <div className="dialog-body shortcuts-dialog-body">
           <div className="shortcuts-list">
             {SHORTCUT_COMMANDS.map(({ id, label, hint }) => {

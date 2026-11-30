@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { useEffect, useRef } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import type { FileEntry } from "../types";
 
@@ -24,6 +25,7 @@ export function DeleteEntryDialog({
   onCancel,
 }: Props) {
   const t = useT();
+  useModalFocus();
   const confirmRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -67,6 +69,7 @@ export function DeleteEntryDialog({
       <div
         className="dialog confirm-dialog"
         role="alertdialog"
+        aria-modal="true"
         aria-labelledby="delete-entry-title"
         onMouseDown={(event) => event.stopPropagation()}
       >

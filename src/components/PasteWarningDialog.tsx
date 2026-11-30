@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { useEffect, useRef, useState } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import { pasteLineCount, pasteLines } from "../terminalPaste";
 
@@ -26,6 +27,7 @@ const PREVIEW_COLUMNS = 120;
  */
 export function PasteWarningDialog({ text, onConfirm, onCancel }: Props) {
   const t = useT();
+  useModalFocus();
   const confirmRef = useRef<HTMLButtonElement>(null);
   const [remember, setRemember] = useState(false);
   // Read once: the checkbox must not change what Enter does mid-keystroke.
@@ -64,6 +66,7 @@ export function PasteWarningDialog({ text, onConfirm, onCancel }: Props) {
       <div
         className="dialog confirm-dialog paste-warning-dialog"
         role="alertdialog"
+        aria-modal="true"
         aria-labelledby="paste-warning-title"
         onMouseDown={(event) => event.stopPropagation()}
       >

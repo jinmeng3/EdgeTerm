@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type MouseEvent } from "react";
+import { useCallback, useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
 
 import { openSession, toggleSessionConnection } from "../../actions";
 import * as api from "../../api";
@@ -133,6 +133,7 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
    * default — see `isOpen`.
    */
   const [open, setOpen] = useState<Record<string, boolean>>({});
+  const [activeTreeItem, setActiveTreeItem] = useState<string | null>(null);
   /**
    * Profile awaiting the user's answer in the delete-confirmation dialog,
    * with how many Sender commands are scoped to it alone (they go with it,
@@ -206,6 +207,28 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
       };
     });
   }, [profiles, groups, filter, open]);
+  const visibleTreeItemKeys = sections.flatMap((section) => [
+    `kind:${section.kind}`,
+    ...(section.collapsed
+      ? []
+      : section.rows.map((row) =>
+          row.type === "group"
+            ? `group:${row.group.id}`
+            : `profile:${row.profile.id || row.profile.name}`,
+        )),
+  ]);
+  const currentTreeItem = visibleTreeItemKeys.includes(activeTreeItem ?? "")
+    ? activeTreeItem
+    : visibleTreeItemKeys[0] ?? null;
+  const moveTreeFocus = (event: KeyboardEvent<HTMLDivElement>, direction: -1 | 1) => {
+    const items = Array.from(event.currentTarget.closest("[role=tree]")?.querySelectorAll<HTMLElement>("[role=treeitem]") ?? []);
+    const next = items[items.indexOf(event.currentTarget) + direction];
+    if (next) {
+      event.preventDefault();
+      setActiveTreeItem(next.dataset.treeItemKey ?? null);
+      next.focus();
+    }
+  };
 
   const toggle = (key: string) =>
     setOpen((prev) => ({ ...prev, [key]: !isOpen(prev, key) }));
@@ -396,7 +419,27 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
     <div
       key={profile.id || profile.name}
       className="row"
+      role="treeitem"
+      aria-level={depth + 2}
+      data-tree-item-key={`profile:${profile.id || profile.name}`}
+      tabIndex={currentTreeItem === `profile:${profile.id || profile.name}` ? 0 : -1}
+      onFocus={(event) => {
+        if (event.target === event.currentTarget) setActiveTreeItem(`profile:${profile.id || profile.name}`);
+      }}
       style={{ paddingLeft: 6 + INDENT * depth }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key === "Enter") {
+          event.preventDefault();
+          void openSession(profile);
+        } else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+          event.preventDefault();
+          const rect = event.currentTarget.getBoundingClientRect();
+          setMenu({ x: rect.left, y: rect.bottom, items: profileMenu(profile) });
+        } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+          moveTreeFocus(event, event.key === "ArrowDown" ? 1 : -1);
+        }
+      }}
       onDoubleClick={() => void openSession(profile)}
       onContextMenu={(event) => openMenu(event, profileMenu(profile))}
       title={describeProfile(
@@ -406,36 +449,16 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
     >
       <span
         className="row-dot"
-        style={{
-          background:
-            profile.color ?? colorForSession(profile.id || profile.name),
-        }}
+        style={{ background: profile.color ?? colorForSession(profile.id || profile.name) }}
       />
       <span className="row-label">{profile.name}</span>
-      {/* SSH and Telnet share a section; the rarer protocol is marked. */}
       {profile.kind === "telnet" && <span className="row-meta">telnet</span>}
       {profile.id && (
         <>
-          <button
-            className="panel-action"
-            onMouseDown={(event) => {
-              event.stopPropagation();
-              onEditProfile(profile);
-            }}
-            title={t("Edit")}
-            aria-label={t("Edit")}
-          >
+          <button className="panel-action" onMouseDown={(event) => event.stopPropagation()} onClick={() => onEditProfile(profile)} title={t("Edit")} aria-label={t("Edit")}>
             <Icon name="edit" />
           </button>
-          <button
-            className="panel-action"
-            onMouseDown={(event) => {
-              event.stopPropagation();
-              void askDeleteProfile(profile);
-            }}
-            title={t("Delete")}
-            aria-label={t("Delete")}
-          >
+          <button className="panel-action" onMouseDown={(event) => event.stopPropagation()} onClick={() => void askDeleteProfile(profile)} title={t("Delete")} aria-label={t("Delete")}>
             <Icon name="close" />
           </button>
         </>
@@ -444,30 +467,47 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
   );
 
   const renderGroup = (row: Extract<Row, { type: "group" }>) => (
-    // Location breadcrumb doubles as the hint that a menu exists here.
     <div
       key={`group:${row.group.id}`}
       className="row is-group"
+      role="treeitem"
+      aria-level={row.depth + 2}
+      aria-expanded={!row.collapsed}
+      data-tree-item-key={`group:${row.group.id}`}
+      tabIndex={currentTreeItem === `group:${row.group.id}` ? 0 : -1}
+      onFocus={(event) => {
+        if (event.target === event.currentTarget) setActiveTreeItem(`group:${row.group.id}`);
+      }}
       style={{ paddingLeft: 6 + INDENT * row.depth }}
       onMouseDown={(event) => {
         if (event.button === 0) toggle(`group:${row.group.id}`);
       }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        const key = `group:${row.group.id}`;
+        if (event.key === "Enter" || (event.key === "ArrowRight" && row.collapsed) || (event.key === "ArrowLeft" && !row.collapsed)) {
+          event.preventDefault();
+          toggle(key);
+        } else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+          event.preventDefault();
+          const rect = event.currentTarget.getBoundingClientRect();
+          setMenu({ x: rect.left, y: rect.bottom, items: groupMenu(row.group) });
+        } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+          moveTreeFocus(event, event.key === "ArrowDown" ? 1 : -1);
+        }
+      }}
       onContextMenu={(event) => openMenu(event, groupMenu(row.group))}
-      title={`${describeLocation(
-        groups,
-        row.group.kind,
-        row.group.id,
-      )} · ${t("right-click for options")}`}
+      title={`${describeLocation(groups, row.group.kind, row.group.id)} · ${t("right-click for options")}`}
     >
-      <span className={`row-caret${row.collapsed ? "" : " is-open"}`}>
-        <Icon name="chevron-right" />
-      </span>
-      <Icon
-        name={row.collapsed ? "folder" : "folder-opened"}
-        className="row-folder"
-      />
+      <span className={`row-caret${row.collapsed ? "" : " is-open"}`}><Icon name="chevron-right" /></span>
+      <Icon name={row.collapsed ? "folder" : "folder-opened"} className="row-folder" />
       <span className="row-label">{row.group.name}</span>
       <span className="row-meta">{row.count}</span>
+      <button className="panel-action" aria-label={`${t("Options")}: ${row.group.name}`} title={t("Options")} onMouseDown={(event) => event.stopPropagation()} onClick={(event) => {
+        event.stopPropagation();
+        const rect = event.currentTarget.getBoundingClientRect();
+        setMenu({ x: rect.left, y: rect.bottom, items: groupMenu(row.group) });
+      }}><span aria-hidden="true">⋯</span></button>
     </div>
   );
 
@@ -520,40 +560,49 @@ export function SessionPanel({ onEditProfile, onNewSession }: Props) {
         />
       </div>
 
-      <div className="panel-body">
+      <div className="panel-body" role="tree" aria-label={t("Session profiles")}>
         {sections.map((section) => (
           <div key={section.kind}>
             <div
               className="row is-section"
+              role="treeitem"
+              aria-level={1}
+              aria-expanded={!section.collapsed}
+              data-tree-item-key={`kind:${section.kind}`}
+              tabIndex={currentTreeItem === `kind:${section.kind}` ? 0 : -1}
+              onFocus={(event) => {
+                if (event.target === event.currentTarget) setActiveTreeItem(`kind:${section.kind}`);
+              }}
               onMouseDown={(event) => {
                 if (event.button === 0) toggle(`kind:${section.kind}`);
               }}
-              onContextMenu={(event) =>
-                openMenu(event, kindMenu(section.kind))
-              }
+              onKeyDown={(event) => {
+                if (event.target !== event.currentTarget) return;
+                if (event.key === "Enter" || (event.key === "ArrowRight" && section.collapsed) || (event.key === "ArrowLeft" && !section.collapsed)) {
+                  event.preventDefault();
+                  toggle(`kind:${section.kind}`);
+                } else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+                  event.preventDefault();
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  setMenu({ x: rect.left, y: rect.bottom, items: kindMenu(section.kind) });
+                } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                  moveTreeFocus(event, event.key === "ArrowDown" ? 1 : -1);
+                }
+              }}
+              onContextMenu={(event) => openMenu(event, kindMenu(section.kind))}
               title={t("Right-click to add a group")}
             >
-              <span
-                className={`row-caret${section.collapsed ? "" : " is-open"}`}
-              >
-                <Icon name="chevron-right" />
-              </span>
+              <span className={`row-caret${section.collapsed ? "" : " is-open"}`}><Icon name="chevron-right" /></span>
               <span className="row-label">{t(section.label)}</span>
               <span className="row-meta">{section.count}</span>
             </div>
-
-            {!section.collapsed &&
-              section.rows.map((row) =>
-                row.type === "group"
-                  ? renderGroup(row)
-                  : renderProfile(row.profile, row.depth),
-              )}
+            {!section.collapsed && section.rows.map((row) =>
+              row.type === "group" ? renderGroup(row) : renderProfile(row.profile, row.depth),
+            )}
           </div>
         ))}
         {filtering && sections.every((section) => section.count === 0) && (
-          <div className="panel-empty">
-            {t("No sessions match")} “{filter.trim()}”.
-          </div>
+          <div className="panel-empty">{t("No sessions match")} “{filter.trim()}”.</div>
         )}
       </div>
 

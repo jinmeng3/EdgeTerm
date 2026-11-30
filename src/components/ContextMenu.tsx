@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 
 import { Icon, type IconName } from "./icons";
@@ -147,12 +148,100 @@ export function ContextMenu({
   className,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const [placement, setPlacement] = useState<{
     left: number;
     top: number;
     flipped: boolean;
   }>({ left: x, top: y, flipped: false });
   const submenu = useSubmenuHover();
+  const focusableItems = (menu: HTMLElement) =>
+    Array.from(
+      menu.querySelectorAll<HTMLElement>(
+        ":scope > .menu-entry, :scope > .menu-submenu-entry > .menu-entry",
+      ),
+    ).filter(
+      (item) =>
+        item.getAttribute("aria-disabled") !== "true" &&
+        !item.matches(":disabled"),
+    );
+
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const active = document.activeElement;
+    openerRef.current = active instanceof HTMLElement ? active : null;
+    focusableItems(element)[0]?.focus();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      const opener = openerRef.current;
+      if (opener?.isConnected) opener.focus();
+    };
+  }, []);
+
+  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const active = document.activeElement;
+    const current = active instanceof HTMLElement ? active : null;
+    const menu = current?.closest<HTMLElement>("[role='menu']");
+    if (!menu || !ref.current?.contains(menu)) return;
+    const entries = focusableItems(menu);
+    const index = current ? entries.indexOf(current) : -1;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (entries.length === 0) return;
+      const next = event.key === "ArrowDown"
+        ? (index + 1 + entries.length) % entries.length
+        : (index <= 0 ? entries.length - 1 : index - 1);
+      entries[next].focus();
+      return;
+    }
+    if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      (event.key === "Home" ? entries[0] : entries[entries.length - 1])?.focus();
+      return;
+    }
+    if (event.key === "ArrowRight") {
+      const entry = current?.closest<HTMLElement>(".menu-submenu-entry");
+      const key = entry?.dataset.submenuKey;
+      if (!key) return;
+      event.preventDefault();
+      submenu.open(key);
+      requestAnimationFrame(() => {
+        const childMenu = entry.querySelector<HTMLElement>(":scope > .menu-submenu");
+        if (childMenu) focusableItems(childMenu)[0]?.focus();
+      });
+      return;
+    }
+    if (event.key === "ArrowLeft") {
+      const childMenu = current?.closest<HTMLElement>(".menu-submenu");
+      const key = childMenu?.dataset.menuKey;
+      if (!key) return;
+      event.preventDefault();
+      submenu.close(key);
+      ref.current
+        ?.querySelector<HTMLElement>(`.menu-submenu-entry[data-submenu-key="${key}"] > .menu-entry`)
+        ?.focus();
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      if (!current) return;
+      event.preventDefault();
+      if (current.getAttribute("aria-haspopup") === "menu") {
+        const entry = current.closest<HTMLElement>(".menu-submenu-entry");
+        const key = entry?.dataset.submenuKey;
+        if (!entry || !key) return;
+        submenu.open(key);
+        requestAnimationFrame(() => {
+          const childMenu = entry.querySelector<HTMLElement>(":scope > .menu-submenu");
+          if (childMenu) focusableItems(childMenu)[0]?.focus();
+        });
+      } else {
+        current.click();
+      }
+    }
+  };
   const t = useT();
 
   useLayoutEffect(() => {
@@ -175,11 +264,23 @@ export function ContextMenu({
       if (!ref.current?.contains(event.target as Node)) onClose();
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      const active = document.activeElement;
+      const childMenu =
+        active instanceof HTMLElement
+          ? active.closest<HTMLElement>(".menu-submenu")
+          : null;
+      const key = childMenu?.dataset.menuKey;
+      if (key) {
+        submenu.close(key);
+        ref.current
+          ?.querySelector<HTMLElement>(`.menu-submenu-entry[data-submenu-key="${key}"] > .menu-entry`)
+          ?.focus();
+        return;
       }
+      onClose();
     };
     // Capture phase: a scroll anywhere (the panel body included) would leave
     // the fixed-position menu floating away from its row.
@@ -195,7 +296,7 @@ export function ContextMenu({
       window.removeEventListener("blur", onClose);
       window.removeEventListener("resize", onClose);
     };
-  }, [onClose]);
+  }, [onClose, submenu.close]);
 
   const renderItems = (level: MenuItem[], parent?: string) => {
     const showLeading = hasLeading(level);
@@ -221,16 +322,24 @@ export function ContextMenu({
           <div
             key={key}
             className={`menu-submenu-entry${submenu.isOpen(path) ? " is-open" : ""}`}
+            data-submenu-key={path}
             {...submenu.entryProps(path)}
           >
-            <div className="menu-entry" role="menuitem" aria-haspopup="menu">
+            <div
+              className="menu-entry"
+              role="menuitem"
+              aria-haspopup="menu"
+              aria-expanded={submenu.isOpen(path)}
+              aria-disabled={item.disabled || undefined}
+              tabIndex={-1}
+            >
               {showLeading && <MenuLeading entry={item} />}
               <span className="menu-entry-label">{t(item.label)}</span>
               <span className="menu-submenu-arrow" aria-hidden="true">
                 <Icon name="chevron-right" />
               </span>
             </div>
-            <div className="menu-dropdown menu-submenu" role="menu">
+            <div className="menu-dropdown menu-submenu" role="menu" data-menu-key={path}>
               {renderItems(item.children, path)}
             </div>
           </div>
@@ -242,6 +351,7 @@ export function ContextMenu({
           type="button"
           role={menuRole(item)}
           aria-checked={item.checked !== undefined ? item.checked : undefined}
+          tabIndex={-1}
           className={[
             "menu-entry",
             item.checked ? "is-checked" : "",
@@ -290,6 +400,8 @@ export function ContextMenu({
         .filter(Boolean)
         .join(" ")}
       role="menu"
+      data-menu-key=""
+      onKeyDown={onMenuKeyDown}
       style={{ left: placement.left, top: placement.top }}
       onContextMenu={(event) => event.preventDefault()}
       {...submenu.rootProps}

@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { useEffect, useRef, useState } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import { pasteLines } from "../terminalPaste";
 
@@ -26,6 +27,7 @@ const PREVIEW_COLUMNS = 120;
  */
 export function ClipboardWriteDialog({ session, text, onAllow, onDeny }: Props) {
   const t = useT();
+  useModalFocus();
   const allowRef = useRef<HTMLButtonElement>(null);
   const [always, setAlways] = useState(false);
   const alwaysRef = useRef(always);
@@ -59,6 +61,7 @@ export function ClipboardWriteDialog({ session, text, onAllow, onDeny }: Props) 
       <div
         className="dialog confirm-dialog paste-warning-dialog"
         role="alertdialog"
+        aria-modal="true"
         aria-labelledby="clipboard-write-title"
         onMouseDown={(event) => event.stopPropagation()}
       >

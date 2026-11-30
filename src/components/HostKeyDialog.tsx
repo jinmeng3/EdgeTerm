@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { useEffect, useRef, useState } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import type { HostKeyPrompt } from "../store";
 
@@ -25,6 +26,7 @@ function serverKeyFile(keyType: string): string {
  */
 export function HostKeyDialog({ prompt, onAccept, onCancel }: Props) {
   const t = useT();
+  useModalFocus();
   const { change } = prompt;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,6 +67,7 @@ export function HostKeyDialog({ prompt, onAccept, onCancel }: Props) {
       <div
         className="dialog confirm-dialog host-key-dialog"
         role="alertdialog"
+        aria-modal="true"
         aria-labelledby="host-key-title"
         onMouseDown={(event) => event.stopPropagation()}
       >

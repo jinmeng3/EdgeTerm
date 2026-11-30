@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import { listSystemFonts, type FontFamily } from "../api";
 import {
@@ -47,6 +48,7 @@ export function FontSizeDialog({
   onClose,
 }: Props) {
   const t = useT();
+  useModalFocus();
   const [panelSize, setPanelSize] = useState(panelFontSize);
   const [bufferSize, setBufferSize] = useState(bufferFontSize);
   const [panelFamily, setPanelFamily] = useState(panelFontFamily);
@@ -111,6 +113,9 @@ export function FontSizeDialog({
     <div className="dialog-backdrop" onMouseDown={onClose}>
       <form
         className="dialog font-size-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="font-size-dialog-title"
         onMouseDown={(event) => event.stopPropagation()}
         onSubmit={(event) => {
           event.preventDefault();
@@ -125,7 +130,7 @@ export function FontSizeDialog({
           });
         }}
       >
-        <div className="dialog-header">{t("Display Settings")}</div>
+        <div className="dialog-header" id="font-size-dialog-title">{t("Display Settings")}</div>
         <div className="dialog-body font-size-dialog-body">
           <label className="font-size-setting">
             <span>

@@ -1,4 +1,5 @@
 import { useT } from "../i18n";
+import { useModalFocus } from "./useModalFocus";
 import type { UpdaterState } from "../updater";
 
 interface Props {
@@ -25,6 +26,7 @@ export function UpdateDialog({
   onCheckAgain,
 }: Props) {
   const t = useT();
+  useModalFocus(state.phase !== "idle");
   if (state.phase === "idle") return null;
 
   const busy = state.phase === "checking" || state.phase === "downloading";
@@ -46,9 +48,12 @@ export function UpdateDialog({
     >
       <div
         className="dialog update-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="update-dialog-title"
         onMouseDown={(event) => event.stopPropagation()}
       >
-        <div className="dialog-header">{title}</div>
+        <div className="dialog-header" id="update-dialog-title">{title}</div>
         <div className="dialog-body update-dialog-body">
           {state.phase === "checking" && (
             <>

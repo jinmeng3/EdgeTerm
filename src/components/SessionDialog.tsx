@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import { openSession } from "../actions";
 import * as api from "../api";
@@ -224,6 +225,7 @@ export function SessionDialog({
   onClose,
 }: Props) {
   const t = useT();
+  useModalFocus();
   const colorPickerRef = useRef<HTMLDivElement>(null);
   const { dialogRef, handleProps: dragHandleProps } =
     useDialogDrag<HTMLDivElement>();

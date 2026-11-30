@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { useEffect, useRef } from "react";
+import { useModalFocus } from "./useModalFocus";
 
 import { tabTitle, type Tab } from "../store";
 
@@ -20,6 +21,7 @@ const LISTED_TABS = 6;
  */
 export function CloseSessionDialog({ tabs, onConfirm, onCancel }: Props) {
   const t = useT();
+  useModalFocus();
   const confirmRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -66,6 +68,7 @@ export function CloseSessionDialog({ tabs, onConfirm, onCancel }: Props) {
       <div
         className="dialog confirm-dialog"
         role="alertdialog"
+        aria-modal="true"
         aria-labelledby="close-session-title"
         onMouseDown={(event) => event.stopPropagation()}
       >
