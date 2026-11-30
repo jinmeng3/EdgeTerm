@@ -249,6 +249,9 @@ export function SessionDialog({
     };
   });
   const [ports, setPorts] = useState<SerialPortDesc[]>([]);
+  const [portsError, setPortsError] = useState<string | null>(null);
+  const [portsLoading, setPortsLoading] = useState(false);
+  const portsRequest = useRef(0);
   // Where recordings go when the profile names no folder; the placeholder.
   const [defaultRecordDir, setDefaultRecordDir] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -266,9 +269,32 @@ export function SessionDialog({
     !!profile.jumpProfileId &&
     !jumpChoices.some((p) => p.id === profile.jumpProfileId);
 
+  const refreshSerialPorts = async () => {
+    const request = ++portsRequest.current;
+    setPortsLoading(true);
+    setPortsError(null);
+    try {
+      const listed = await api.listSerialPorts();
+      if (request !== portsRequest.current || profile.kind !== "serial") return;
+      setPorts(listed);
+    } catch (failure) {
+      if (request !== portsRequest.current || profile.kind !== "serial") return;
+      setPortsError(String(failure));
+    } finally {
+      if (request === portsRequest.current) setPortsLoading(false);
+    }
+  };
+
   useEffect(() => {
-    if (profile.kind !== "serial") return;
-    api.listSerialPorts().then(setPorts).catch(() => setPorts([]));
+    if (profile.kind !== "serial") {
+      setPortsLoading(false);
+      setPortsError(null);
+      return;
+    }
+    void refreshSerialPorts();
+    return () => {
+      portsRequest.current += 1;
+    };
   }, [profile.kind]);
 
   useEffect(() => {
@@ -1171,18 +1197,19 @@ export function SessionDialog({
                     <button
                       type="button"
                       className="btn serial-refresh"
-                      onClick={() =>
-                        api
-                          .listSerialPorts()
-                          .then(setPorts)
-                          .catch(() => undefined)
-                      }
+                      onClick={() => void refreshSerialPorts()}
+                      disabled={portsLoading}
                       title={t("Refresh serial ports")}
                       aria-label={t("Refresh serial ports")}
                     >
                       <Icon name="refresh" />
                     </button>
                   </div>
+                  {portsError && (
+                    <span className="session-field-hint session-dialog-error" role="alert">
+                      {t("Could not load serial ports: {error}").replace("{error}", portsError)}
+                    </span>
+                  )}
                   <small className="session-field-hint">
                     {selectedPort?.description ||
                       (ports.length

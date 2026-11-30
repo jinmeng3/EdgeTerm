@@ -56,6 +56,7 @@ import {
 } from "./types";
 import { useUpdater } from "./updater";
 import { useT } from "./i18n";
+import { translate } from "./i18n";
 
 // The largest dialog in the application, and one nothing shows until the user
 // asks for a session, so it is not part of what the window opens with.
@@ -77,6 +78,7 @@ const hasLiveSessions = () =>
 
 export default function App() {
   const t = useT();
+  const language = useStore((s) => s.language);
   const updater = useUpdater();
   const activeId = useStore((s) => s.activeId);
   const panels = useStore((s) => s.panels);
@@ -156,14 +158,29 @@ export default function App() {
   const [rightWidth, setRightWidth] = useState(220);
   const [bottomHeight, setBottomHeight] = useState(160);
   const [senderExpanded, setSenderExpanded] = useState(false);
+  const [profilesLoadError, setProfilesLoadError] = useState<string | null>(null);
 
   // --- backend events -------------------------------------------------------
 
+  const reloadProfiles = useCallback(async () => {
+    setProfilesLoadError(null);
+    try {
+      await loadProfiles();
+    } catch (error) {
+      setProfilesLoadError(
+        translate("Could not load sessions: {error}", language).replace(
+          "{error}",
+          String(error),
+        ),
+      );
+    }
+  }, [loadProfiles, language]);
+
   useEffect(() => {
-    void loadProfiles();
+    void reloadProfiles();
     // Opt-in feature: fetch the history only for users who enabled it.
     if (useStore.getState().suggestionsEnabled) commandHistory.load();
-  }, [loadProfiles]);
+  }, [reloadProfiles]);
 
   // The window is hidden until there is an interface to show, so the
   // application opens on the UI rather than on an empty frame (issue #35).
@@ -344,6 +361,9 @@ export default function App() {
 
       // The modifier scheme is platform-specific (⌘ on macOS, Alt elsewhere)
       // and lives in shortcuts.ts; only the dispatch happens here.
+      // Shortcuts must not escape an actual modal dialog; ordinary overlays
+      // (such as search) do not block application shortcuts.
+      if (document.querySelector(".dialog-backdrop")) return;
       const shortcut = matchAppShortcut(event);
       if (!shortcut) return;
 
@@ -477,6 +497,14 @@ export default function App() {
         onCheckForUpdates={() => void updater.checkForUpdates()}
         onAbout={() => setAboutOpen(true)}
       />
+      {profilesLoadError && (
+        <div className="dialog-error" role="alert">
+          <span>{profilesLoadError}</span>
+          <button className="btn" onClick={() => void reloadProfiles()}>
+            {t("Retry")}
+          </button>
+        </div>
+      )}
 
       <div className="app-body">
         <div className="main">

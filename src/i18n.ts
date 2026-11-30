@@ -637,6 +637,9 @@ const zhCN: Record<string, string> = {
   "Save Session": "保存会话",
   "{section} (no group)": "{section}（未分组）",
   "Description": "描述",
+  "Could not load sessions: {error}": "无法加载会话：{error}",
+  "Sessions": "会话",
+  "Could not load serial ports: {error}": "无法加载串口：{error}",
 };
 
 export function translate(text: string, language: Language): string {

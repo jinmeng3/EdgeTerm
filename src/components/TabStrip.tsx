@@ -7,6 +7,7 @@ import {
   useState,
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 
 import { useT } from "../i18n";
@@ -519,6 +520,43 @@ export function TabStrip({ paneId, onSaveSession }: Props) {
       ? dropTarget.index
       : null;
 
+  const onTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    id: string,
+  ) => {
+    if (event.target !== event.currentTarget) return;
+    const index = tabs.findIndex((tab) => tab.info.id === id);
+    let nextIndex: number | null = null;
+    switch (event.key) {
+      case "ArrowRight":
+        nextIndex = (index + 1) % tabs.length;
+        break;
+      case "ArrowLeft":
+        nextIndex = (index - 1 + tabs.length) % tabs.length;
+        break;
+      case "Home":
+        nextIndex = 0;
+        break;
+      case "End":
+        nextIndex = tabs.length - 1;
+        break;
+      case "Enter":
+      case " ":
+        event.preventDefault();
+        setActive(id);
+        return;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const next = tabs[nextIndex];
+    if (!next) return;
+    setActive(next.info.id);
+    stripRef.current
+      ?.querySelectorAll<HTMLElement>(".tab")
+      [nextIndex]?.focus();
+  };
+
   return (
     <div
       className={[
@@ -531,6 +569,8 @@ export function TabStrip({ paneId, onSaveSession }: Props) {
         .join(" ")}
       ref={stripRef}
       data-pane-id={paneId}
+      role="tablist"
+      aria-label={t("Sessions")}
       onScroll={updateOverflow}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -558,6 +598,11 @@ export function TabStrip({ paneId, onSaveSession }: Props) {
               .join(" ")}
             style={{ "--session-color": sessionColor } as CSSProperties}
             data-tab-id={tab.info.id}
+            role="tab"
+            aria-selected={active}
+            tabIndex={active ? 0 : -1}
+            aria-label={`${tab.number}. ${tabTitle(tab)}`}
+            onKeyDown={(event) => onTabKeyDown(event, tab.info.id)}
             onMouseDown={() => setActive(tab.info.id)}
             title={`${tab.info.protocol} · ${tab.info.address} · ${
               tab.commandActivity === "running"

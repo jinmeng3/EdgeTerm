@@ -102,6 +102,27 @@ describe("Filer sort controls", () => {
     expect(names()).toEqual(["folder", "file2", "file10", "file1"]);
   });
 
+  it("supports keyboard selection and opening entries in the accessible file list", async () => {
+    const list = container.querySelector<HTMLDivElement>('[role="listbox"]')!;
+    const currentPath = container.querySelector<HTMLInputElement>(".filer-path input")!.value;
+    const folderPath = `${currentPath.replace(/\/$/, "")}/folder`;
+    expect(list.getAttribute("aria-multiselectable")).toBe("true");
+    const key = (key: string) => act(() => list.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true }),
+    ));
+
+    key("ArrowDown");
+    expect(list.getAttribute("aria-activedescendant")).toBe("filer-entry-0");
+    expect(rows()[0].getAttribute("aria-selected")).toBe("true");
+    key(" ");
+    expect(rows()[0].getAttribute("aria-selected")).toBe("false");
+    key(" ");
+    await act(async () => list.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    ));
+    expect(api.localList).toHaveBeenLastCalledWith(folderPath);
+  });
+
   it("offers size sorting in the narrow sidebar and retains it across refresh, navigation and remount", async () => {
     expect(button("Sort by Size")).toBeNull();
     await chooseSort("Size");
@@ -109,8 +130,9 @@ describe("Filer sort controls", () => {
     expect(names()).toEqual(expected);
     await click("Refresh");
     expect(names()).toEqual(expected);
+    const currentPath = container.querySelector<HTMLInputElement>(".filer-path input")!.value;
     await act(async () => rows()[0].dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
-    expect(api.localList).toHaveBeenLastCalledWith("/local/folder");
+    expect(api.localList).toHaveBeenLastCalledWith(`${currentPath}/folder`);
     expect(names()).toEqual(expected);
     act(() => root.render(null));
     await mount();

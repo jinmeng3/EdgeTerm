@@ -181,6 +181,7 @@ export function FilerPanel() {
     [listingEntries, sort],
   );
   const [selection, setSelection] = useState<FileSelection>(EMPTY_SELECTION);
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const source = sshFiles ? tab!.info.id : LOCAL_SOURCE;
   const { activity, busy, error, transfer } = useFilerActivity(source);
   const { setError, cancelTransfer } = activity;
@@ -295,6 +296,7 @@ export function FilerPanel() {
         setDraft(listing.path);
         setEntries(listing.entries);
         setSelection(EMPTY_SELECTION);
+        setActiveIndex(null);
         rememberPath(remoteId ?? LOCAL_SOURCE, listing.path);
         return true;
       } catch (e) {
@@ -1232,6 +1234,41 @@ export function FilerPanel() {
   const onListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     // Keys typed into the new entry's name field bubble up through the list.
     if (event.target !== event.currentTarget) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (entries.length === 0) return;
+      const next =
+        activeIndex === null
+          ? event.key === "ArrowDown"
+            ? 0
+            : entries.length - 1
+          : Math.max(
+              0,
+              Math.min(
+                entries.length - 1,
+                activeIndex + (event.key === "ArrowDown" ? 1 : -1),
+              ),
+            );
+      setActiveIndex(next);
+      setSelection(
+        selectEntry(selection, entryOrder, entries[next].path, "replace"),
+      );
+      return;
+    }
+    if (event.key === " " || event.key === "Enter") {
+      if (activeIndex === null) return;
+      const entry = entries[activeIndex];
+      if (!entry) return;
+      event.preventDefault();
+      if (event.key === " ") {
+        setSelection(
+          selectEntry(selection, entryOrder, entry.path, "toggle"),
+        );
+      } else {
+        activate(entry);
+      }
+      return;
+    }
     const typed = typeToSelect(
       entries,
       selection,
@@ -1420,6 +1457,9 @@ export function FilerPanel() {
 
       <div
         className="panel-body filer-list"
+        role="listbox"
+        aria-multiselectable="true"
+        aria-activedescendant={activeIndex === null ? undefined : `filer-entry-${activeIndex}`}
         tabIndex={0}
         onKeyDown={onListKeyDown}
         onContextMenu={(event) => openMenu(event, folderMenu())}
@@ -1457,13 +1497,17 @@ export function FilerPanel() {
             />
           </div>
         )}
-        {entries.map((entry) => {
+        {entries.map((entry, index) => {
           const kind = entryKind(entry);
           return (
             <div
               key={entry.path}
+              id={`filer-entry-${index}`}
+              role="option"
+              aria-selected={selection.paths.includes(entry.path)}
               className={`row filer-entry is-${kind}${selection.paths.includes(entry.path) ? " is-active" : ""}${dragOut?.path === entry.path ? " is-dragging-out" : ""}`}
               onMouseDown={(event) => {
+                setActiveIndex(index);
                 const mode = clickMode(event, IS_MAC);
                 if (mode) {
                   setSelection(

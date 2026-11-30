@@ -10,13 +10,13 @@ vi.mock("../api", async (importOriginal) => ({
   closeSession: vi.fn(),
   resizeSession: vi.fn().mockResolvedValue(undefined),
   defaultRecordingDir: vi.fn().mockResolvedValue("/recordings"),
+  listSerialPorts: vi.fn().mockResolvedValue([]),
 }));
-
 import * as api from "../api";
 import { ensureController } from "../actions";
 import { useStore } from "../store";
 import { allControllers, disposeController, getController } from "../terminalRegistry";
-import type { SessionProfile } from "../types";
+import type { SerialPortDesc, SessionProfile } from "../types";
 import { SessionDialog } from "./SessionDialog";
 import { TabStrip } from "./TabStrip";
 
@@ -90,7 +90,7 @@ describe("tab session commands", () => {
       disconnect() {}
     });
     Element.prototype.scrollIntoView = vi.fn();
-    useStore.setState({ ...initialState }, true);
+    useStore.setState({ ...initialState, language: "en" }, true);
     addTab("source", profile);
     const otherPane = useStore.getState().splitPane(sourcePane, "right");
     addTab("foreground", { ...profile, name: "Other server", host: "other.example" });
@@ -147,6 +147,76 @@ describe("tab session commands", () => {
     expect(original.term.buffer.active.getLine(0)?.translateToString(true)).toBe("existing output");
     expect(api.closeSession).not.toHaveBeenCalled();
     expect(api.saveProfile).not.toHaveBeenCalled();
+  });
+
+  it("exposes keyboard-operable tabs with arrow and Home navigation", () => {
+    act(() => {
+      useStore.setState({ activePaneId: sourcePane });
+      addTab("keyboard-second", {
+        ...profile,
+        name: "Keyboard second",
+        host: "keyboard.example",
+      });
+      useStore.getState().setActive("source");
+    });
+    const tablist = container.querySelector('[role="tablist"]')!;
+    const tabs = [...container.querySelectorAll<HTMLElement>('[role="tab"]')];
+    expect(tablist.getAttribute("aria-label")).toBe("Sessions");
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    act(() => tabs[0].dispatchEvent(new KeyboardEvent("keydown", {
+      key: "ArrowRight", bubbles: true,
+    })));
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(tabs[1]);
+    act(() => tabs[1].dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Home", bubbles: true,
+    })));
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(tabs[0]);
+  });
+
+  it("ignores serial-port results from a superseded request", async () => {
+    let resolveOld!: (ports: SerialPortDesc[]) => void;
+    let resolveNew!: (ports: SerialPortDesc[]) => void;
+    const oldRequest = new Promise<SerialPortDesc[]>((resolve) => { resolveOld = resolve; });
+    const newRequest = new Promise<SerialPortDesc[]>((resolve) => { resolveNew = resolve; });
+    vi.mocked(api.listSerialPorts)
+      .mockReturnValueOnce(oldRequest)
+      .mockReturnValueOnce(newRequest);
+    const dialogContainer = document.createElement("div");
+    document.body.append(dialogContainer);
+    const dialogRoot = createRoot(dialogContainer);
+    try {
+      await act(async () => dialogRoot.render(createElement(SessionDialog, {
+        initial: { ...profile, id: "serial-profile", kind: "serial", portName: "" },
+        onClose: vi.fn(),
+      })));
+      const chooseProtocol = (name: string) => {
+        const option = [...dialogContainer.querySelectorAll<HTMLButtonElement>('[role="radio"]')]
+          .find((button) => button.textContent?.includes(name))!;
+        act(() => option.click());
+      };
+      chooseProtocol("SSH / Telnet");
+      chooseProtocol("Serial");
+      expect(api.listSerialPorts).toHaveBeenCalledTimes(2);
+
+      const freshPorts = [{ portName: "COM2", portType: "USB", description: "new port" }];
+      await act(async () => {
+        resolveNew(freshPorts);
+        await newRequest;
+      });
+      await act(async () => {
+        resolveOld([{ portName: "COM1", portType: "USB", description: "stale port" }]);
+        await oldRequest;
+      });
+      const select = dialogContainer.querySelector<HTMLSelectElement>(".serial-port-row select")!;
+      expect([...select.options].map((option) => option.value)).toContain("COM2");
+      expect([...select.options].map((option) => option.value)).not.toContain("COM1");
+    } finally {
+      act(() => dialogRoot.unmount());
+      dialogContainer.remove();
+    }
   });
 
   it("saves the right-clicked session's settings without reconnecting and updates the same profile next time", async () => {
