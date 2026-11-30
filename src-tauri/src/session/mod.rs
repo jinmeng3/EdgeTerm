@@ -32,6 +32,9 @@ pub enum SftpRequest {
     List {
         path: String,
     },
+    DirectorySizes {
+        path: String,
+    },
     Canonicalize {
         path: String,
     },
@@ -81,6 +84,7 @@ pub enum SftpRequest {
 #[derive(Debug)]
 pub enum SftpResponse {
     Listing(DirListing),
+    DirectorySizes(std::collections::HashMap<String, u64>),
     Path(String),
     Done,
 }

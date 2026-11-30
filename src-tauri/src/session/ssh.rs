@@ -1379,6 +1379,9 @@ async fn run_sftp(sftp: Arc<SftpSession>, request: SftpRequest) -> Result<SftpRe
                 entries,
             }))
         }
+        SftpRequest::DirectorySizes { path } => Ok(SftpResponse::DirectorySizes(
+            recursive_directory_sizes(&sftp, &path).await?,
+        )),
         SftpRequest::Mkdir { path } => {
             sftp.create_dir(path).await?;
             Ok(SftpResponse::Done)
@@ -1444,6 +1447,59 @@ async fn run_sftp(sftp: Arc<SftpSession>, request: SftpRequest) -> Result<SftpRe
             Ok(SftpResponse::Done)
         }
     }
+}
+
+/// Sums file metadata below one remote directory without reading file contents.
+/// Directory symlinks are skipped so links cannot lead outside the tree or loop.
+async fn recursive_directory_sizes(
+    sftp: &SftpSession,
+    root: &str,
+) -> Result<std::collections::HashMap<String, u64>> {
+    let mut pending = vec![(root.to_owned(), false)];
+    let mut direct_sizes = std::collections::HashMap::new();
+    let mut children_by_directory = std::collections::HashMap::<String, Vec<String>>::new();
+    let mut sizes = std::collections::HashMap::<String, u64>::new();
+
+    while let Some((directory, visited)) = pending.pop() {
+        if visited {
+            let mut size: u64 = direct_sizes.remove(&directory).unwrap_or_default();
+            if let Some(children) = children_by_directory.remove(&directory) {
+                for child in children {
+                    size = size.saturating_add(sizes.get(&child).copied().unwrap_or_default());
+                }
+            }
+            sizes.insert(directory, size);
+            continue;
+        }
+
+        pending.push((directory.clone(), true));
+        let mut direct_size = 0_u64;
+        let mut child_directories = Vec::new();
+
+        for entry in sftp.read_dir(directory.clone()).await? {
+            let name = entry.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+
+            let metadata = entry.metadata();
+            if metadata.is_symlink() {
+                continue;
+            }
+
+            if entry.file_type().is_dir() {
+                child_directories.push(join_remote(&directory, &name));
+            } else {
+                direct_size = direct_size.saturating_add(metadata.size.unwrap_or(0));
+            }
+        }
+
+        direct_sizes.insert(directory.clone(), direct_size);
+        children_by_directory.insert(directory, child_directories.clone());
+        pending.extend(child_directories.into_iter().map(|child| (child, false)));
+    }
+
+    Ok(sizes)
 }
 
 async fn download_file(

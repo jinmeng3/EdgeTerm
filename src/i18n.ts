@@ -640,6 +640,12 @@ const zhCN: Record<string, string> = {
   "Could not load sessions: {error}": "无法加载会话：{error}",
   "Sessions": "会话",
   "Could not load serial ports: {error}": "无法加载串口：{error}",
+  "Calculate Size": "统计大小",
+  "Calculating size…": "正在统计大小…",
+  "Calculated size": "统计结果",
+  "File size: {size}": "文件大小：{size}",
+  "Folder size: {size}": "文件夹大小：{size}",
+  "Could not calculate size: {error}": "无法统计大小：{error}",
 };
 
 export function translate(text: string, language: Language): string {

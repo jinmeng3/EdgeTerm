@@ -533,6 +533,20 @@ pub async fn sftp_list(state: State<'_, AppState>, id: String, path: String) -> 
     expect_listing(state.sessions.sftp(&id, SftpRequest::List { path }).await?)
 }
 
+#[tauri::command]
+pub async fn sftp_directory_sizes(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<std::collections::HashMap<String, u64>> {
+    expect_directory_sizes(
+        state
+            .sessions
+            .sftp(&id, SftpRequest::DirectorySizes { path })
+            .await?,
+    )
+}
+
 /// Resolves `..`, symlinks and relative paths on the remote host.
 #[tauri::command]
 pub async fn sftp_canonicalize(
@@ -1141,6 +1155,15 @@ fn expect_listing(response: SftpResponse) -> Result<DirListing> {
 fn expect_path(response: SftpResponse) -> Result<String> {
     match response {
         SftpResponse::Path(path) => Ok(path),
+        _ => Err(AppError::new("unexpected sftp response")),
+    }
+}
+
+fn expect_directory_sizes(
+    response: SftpResponse,
+) -> Result<std::collections::HashMap<String, u64>> {
+    match response {
+        SftpResponse::DirectorySizes(sizes) => Ok(sizes),
         _ => Err(AppError::new("unexpected sftp response")),
     }
 }

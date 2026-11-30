@@ -410,6 +410,7 @@ pub fn run() {
             commands::zmodem_finish_file,
             commands::sftp_home,
             commands::sftp_list,
+            commands::sftp_directory_sizes,
             commands::sftp_canonicalize,
             commands::sftp_mkdir,
             commands::sftp_create_file,

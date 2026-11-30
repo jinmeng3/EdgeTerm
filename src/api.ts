@@ -245,6 +245,9 @@ export const sftpHome = (id: string) => invoke<string>("sftp_home", { id });
 export const sftpList = (id: string, path: string) =>
   invoke<DirListing>("sftp_list", { id, path });
 
+export const sftpDirectorySizes = (id: string, path: string) =>
+  invoke<Record<string, number>>("sftp_directory_sizes", { id, path });
+
 export const sftpCanonicalize = (id: string, path: string) =>
   invoke<string>("sftp_canonicalize", { id, path });
 

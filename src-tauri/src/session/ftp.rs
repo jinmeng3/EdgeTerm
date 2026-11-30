@@ -429,6 +429,9 @@ fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpR
             upload_directory(connection, &local, &remote, &progress, &cancel)?;
             Ok(SftpResponse::Done)
         }
+        SftpRequest::DirectorySizes { .. } => Err(AppError::new(
+            "directory size is only supported for SSH sessions",
+        )),
     }
 }
 

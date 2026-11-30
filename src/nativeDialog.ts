@@ -1,5 +1,6 @@
 import {
   ask as askNative,
+  message as messageNative,
   open as openNative,
   save as saveNative,
   type ConfirmDialogOptions,
@@ -46,4 +47,10 @@ export async function ask(
 ): Promise<boolean> {
   await pointer();
   return askNative(message, options);
+}
+
+/** Shows a system message dialog after restoring the mouse pointer. */
+export async function message(text: string, title?: string) {
+  await pointer();
+  return messageNative(text, title ? { title } : undefined);
 }

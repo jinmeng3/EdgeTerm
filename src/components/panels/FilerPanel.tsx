@@ -42,6 +42,7 @@ import {
 } from "../../fileSort";
 import {
   ask,
+  message,
   open as openDialog,
   save as saveDialog,
 } from "../../nativeDialog";
@@ -127,6 +128,44 @@ const LOCAL_SOURCE = "";
  */
 const lastPaths = new Map<string, string>();
 
+const DIRECTORY_SIZE_CACHE_TTL_MS = 60_000;
+
+interface CachedDirectorySize {
+  size: number;
+  cachedAt: number;
+}
+
+const directorySizeCache = new Map<string, Map<string, CachedDirectorySize>>();
+
+function cacheDirectorySizes(sessionId: string, sizes: Record<string, number>): void {
+  const now = Date.now();
+  for (const [id, paths] of directorySizeCache) {
+    for (const [path, cached] of paths) {
+      if (now - cached.cachedAt >= DIRECTORY_SIZE_CACHE_TTL_MS) paths.delete(path);
+    }
+    if (paths.size === 0) directorySizeCache.delete(id);
+  }
+
+  const paths = directorySizeCache.get(sessionId) ?? new Map();
+  for (const [path, size] of Object.entries(sizes)) {
+    paths.set(path, { size, cachedAt: now });
+  }
+  directorySizeCache.set(sessionId, paths);
+}
+
+function getCachedDirectorySize(sessionId: string, path: string): number | undefined {
+  const paths = directorySizeCache.get(sessionId);
+  const cached = paths?.get(path);
+  if (!paths || !cached) return undefined;
+  if (Date.now() - cached.cachedAt >= DIRECTORY_SIZE_CACHE_TTL_MS) {
+    paths.delete(path);
+    if (paths.size === 0) directorySizeCache.delete(sessionId);
+    return undefined;
+  }
+  return cached.size;
+}
+
+
 /** Keep the view order when hiding or redocking the panel, for this run. */
 let lastSort = DEFAULT_FILE_SORT;
 
@@ -197,6 +236,39 @@ export function FilerPanel() {
   const sortMenuWasOpen = useRef(false);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [pendingDelete, setPendingDelete] = useState<FileEntry | null>(null);
+  const [calculatingSize, setCalculatingSize] = useState(false);
+  const calculateEntrySize = async (entry: FileEntry) => {
+    if (!tab || tab.info.kind !== "ssh" || tab.state !== "connected") return;
+    setCalculatingSize(entry.isDir);
+    try {
+      let size = entry.size;
+      if (entry.isDir) {
+        const sizes = await api.sftpDirectorySizes(tab.info.id, entry.path);
+        cacheDirectorySizes(tab.info.id, sizes);
+        setShowSize(true);
+        const directorySize = sizes[entry.path];
+        if (directorySize === undefined) {
+          throw new Error("Directory size result did not include the requested path");
+        }
+        size = directorySize;
+      }
+      const result = entry.isDir ? "Folder size: {size}" : "File size: {size}";
+      await message(
+        t(result).replace("{size}", formatBytes(size)),
+        t("Calculated size"),
+      );
+    } catch (error) {
+      setError(
+        t("Could not calculate size: {error}").replace(
+          "{error}",
+          error instanceof Error ? error.message : String(error),
+        ),
+      );
+    } finally {
+      setCalculatingSize(false);
+    }
+  };
+
   const [openWithApps, setOpenWithApps] = useState<string[]>(loadOpenWithApps);
   const [dragOver, setDragOver] = useState<DropVerdict | null>(null);
   const [dragOut, setDragOut] = useState<DragOutState | null>(null);
@@ -1113,6 +1185,15 @@ export function FilerPanel() {
           },
         ]
       : []),
+    ...(tab?.info.kind === "ssh" && !entry.isSymlink
+      ? [
+          {
+            label: "Calculate Size",
+            disabled: busy || calculatingSize,
+            action: () => void calculateEntrySize(entry),
+          },
+        ]
+      : []),
     "separator",
     { label: "Copy Path", icon: "copy", action: () => copyText(entry.path) },
     { label: "Copy Name", icon: "tag", action: () => copyText(entry.name) },
@@ -1499,6 +1580,10 @@ export function FilerPanel() {
         )}
         {entries.map((entry, index) => {
           const kind = entryKind(entry);
+          const cachedSize =
+            entry.isDir && remote && tab
+              ? getCachedDirectorySize(tab.info.id, entry.path)
+              : undefined;
           return (
             <div
               key={entry.path}
@@ -1537,7 +1622,11 @@ export function FilerPanel() {
               <span className="row-label">{entry.name}</span>
               {showSize && (
                 <span className="filer-col-size row-meta">
-                  {formatEntrySize(entry)}
+                  {entry.isDir
+                    ? cachedSize === undefined
+                      ? ""
+                      : formatBytes(cachedSize)
+                    : formatEntrySize(entry)}
                 </span>
               )}
               <span className="filer-col-date row-meta">
@@ -1645,7 +1734,11 @@ export function FilerPanel() {
               {formatEntrySummary(entries, t)}
               {selected.length > 1 && ` · ${selected.length} ${t("selected")}`}
             </span>
-            {busy && <span>{t("working…")}</span>}
+            {(busy || calculatingSize) && (
+              <span role="status">
+                {calculatingSize ? t("Calculating size…") : t("working…")}
+              </span>
+            )}
           </>
         )}
       </div>
