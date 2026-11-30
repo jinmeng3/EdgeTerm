@@ -1,13 +1,18 @@
 # Dependencies
 /node_modules/
 
-# Build outputs and caches
+# Frontend and Tauri build output
 /dist/
 /dist-ssr/
 /coverage/
 /src-tauri/target/
 /src-tauri/gen/schemas/
 *.tsbuildinfo
+
+# Release artifacts copied to the repository root
+/EdgeTerm_*_x64-setup.exe
+/EdgeTerm_*_x64-portable.zip
+/EdgeTerm_*_x64-portable.exe
 
 # Logs
 logs/
@@ -18,7 +23,7 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-# Local configuration and environment files
+# Local environment and configuration
 *.local
 .env
 .env.*
@@ -27,14 +32,21 @@ lerna-debug.log*
 /.claude/settings.local.json
 /CLAUDE.md
 
-# Editor directories and files
-.vscode/
-.idea/
+# Test and tool scratch files
+/%TEMP%/edgeterm-version-check/
+.serena/
+# CodeGraph data is machine-local and must not be uploaded.
+/.codegraph/
+
+# Operating system files
 .DS_Store
 Thumbs.db
+
+# Editors and IDEs
+.vscode/
+.idea/
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
-.serena/
