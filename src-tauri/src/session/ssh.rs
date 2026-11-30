@@ -44,6 +44,11 @@ const TRANSFER_PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 const TRANSFER_CHUNK_SIZE: usize = 1024 * 1024;
 /// Larger SFTP packets reduce request round trips on high-latency links.
 const SFTP_MAX_PACKET_LEN: u32 = 1024 * 1024;
+const SFTP_TRANSFER_INITIAL_WORKERS: usize = 8;
+const SFTP_TRANSFER_MAX_WORKERS: usize = 16;
+const SFTP_TUNING_SAMPLE_CHUNKS: usize = 10;
+const SFTP_TUNING_MIN_INTERVAL: Duration = Duration::from_millis(100);
+const SFTP_MAX_CONCURRENT_WRITES_PER_HANDLE: usize = 1;
 /// How often an SFTP-only session, which has no channel to read from, checks
 /// that its transport is still alive so a dropped connection is reported.
 const SFTP_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
@@ -1590,8 +1595,8 @@ where
     }
     let (staged, file) = LocalDownloadTemp::create(local)?;
     let mut target = tokio::fs::File::from_std(file);
-    let copied = if let Some(size) = size {
-        copy_sftp_pipelined(sources, size, &mut target, cancel, on_chunk).await
+    let transferred = if let Some(size) = size {
+        copy_sftp_pipelined(sources, size, &mut target, cancel, on_chunk).await?
     } else {
         let mut source = sources.pop().expect("the original SFTP handle is present");
         let copied = copy_in_chunks(&mut source, &mut target, cancel, on_chunk).await;
@@ -1599,13 +1604,14 @@ where
         match copied {
             Ok(transferred) => {
                 close_result?;
-                Ok(transferred)
+                transferred
             }
-            return Err(error.into());
+            Err(error) => return Err(error.into()),
         }
     };
     target.flush().await?;
-    source.close().await?;
+    drop(target);
+    staged.commit(local)?;
     Ok(transferred)
 }
 
