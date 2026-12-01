@@ -173,6 +173,10 @@ jobs:
               echo "**Full Changelog**: ${repo_url}/compare/${previous_tag}...${TAG_NAME}"
               echo
             fi
+          if [[ "$APP_VERSION" == "1.0.11" ]]; then
+            echo "**Updater key migration:** Existing installations that trust the previous updater key cannot apply this release through the in-app updater. Install this version manually once; subsequent signed updates use the new key."
+            echo
+          fi
             echo "The application checks this release for signed updates automatically. Download the installer matching your operating system and CPU architecture for a manual installation."
             echo
             echo "No installation needed: the Windows portable ZIP and single-file portable EXE run directly. The EXE creates an adjacent data directory on first launch to keep its configuration portable; Linux AppImages run in place as well."
