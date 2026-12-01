@@ -23,6 +23,7 @@ export interface DisplaySettings {
   bufferFontSize: number;
   panelFontFamily: string;
   bufferFontFamily: string;
+  bufferCjkFontFamily: string;
   terminalScrollback: number;
   cursorStyle: CursorStyle;
   cursorBlink: boolean;
@@ -41,6 +42,7 @@ export function FontSizeDialog({
   bufferFontSize,
   panelFontFamily,
   bufferFontFamily,
+  bufferCjkFontFamily,
   terminalScrollback,
   cursorStyle,
   cursorBlink,
@@ -53,6 +55,7 @@ export function FontSizeDialog({
   const [bufferSize, setBufferSize] = useState(bufferFontSize);
   const [panelFamily, setPanelFamily] = useState(panelFontFamily);
   const [bufferFamily, setBufferFamily] = useState(bufferFontFamily);
+  const [bufferCjkFamily, setBufferCjkFamily] = useState(bufferCjkFontFamily);
   const [scrollback, setScrollback] = useState(terminalScrollback);
   const [cursor, setCursor] = useState<CursorStyle>(cursorStyle);
   const [blink, setBlink] = useState(cursorBlink);
@@ -64,6 +67,9 @@ export function FontSizeDialog({
   const [probedUi] = useState(() => installedFonts("ui", panelFontFamily));
   const [probedMono] = useState(() =>
     installedFonts("mono", bufferFontFamily),
+  );
+  const [probedCjk] = useState(() =>
+    installedFonts("ui", bufferCjkFontFamily),
   );
   // The backend reads the font directories meanwhile: every family it finds
   // joins the suggestions when it answers, and the probe stands on its own if
@@ -90,6 +96,11 @@ export function FontSizeDialog({
   const monoFonts = useMemo(
     () => fontChoices("mono", probedMono, systemFonts),
     [probedMono, systemFonts],
+  );
+
+  const cjkFonts = useMemo(
+    () => fontChoices("ui", probedCjk, systemFonts),
+    [probedCjk, systemFonts],
   );
 
   useEffect(() => {
@@ -124,6 +135,7 @@ export function FontSizeDialog({
             bufferFontSize: bufferSize,
             panelFontFamily: panelFamily.trim(),
             bufferFontFamily: bufferFamily.trim(),
+            bufferCjkFontFamily: bufferCjkFamily.trim(),
             terminalScrollback: scrollback,
             cursorStyle: cursor,
             cursorBlink: blink,
@@ -205,13 +217,22 @@ export function FontSizeDialog({
           </label>
 
           <FontFamilyField
-            id="buffer-font-family"
-            label={t("Buffer font")}
-            hint={t("Terminal typeface; pick a monospaced one")}
+            id="buffer-english-font-family"
+            label={t("English terminal font")}
+            hint={t("Used for English terminal characters; choose a monospaced family")}
             role="mono"
             value={bufferFamily}
             fonts={monoFonts}
             onChange={setBufferFamily}
+          />
+          <FontFamilyField
+            id="buffer-chinese-font-family"
+            label={t("Chinese terminal font")}
+            hint={t("Fallback for CJK glyphs missing from the English font")}
+            role="mono"
+            value={bufferCjkFamily}
+            fonts={cjkFonts}
+            onChange={setBufferCjkFamily}
           />
 
           {/* A div, not a label: the row holds two controls of its own. */}
@@ -274,6 +295,7 @@ export function FontSizeDialog({
               setBufferSize(BUFFER_FONT_SIZE.default);
               setPanelFamily("");
               setBufferFamily("");
+              setBufferCjkFamily("");
               setScrollback(TERMINAL_SCROLLBACK.default);
               setCursor("block");
               setBlink(true);

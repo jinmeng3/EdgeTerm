@@ -9,7 +9,7 @@ const MONO_FACES: string = IS_MAC
   ? "Menlo, Monaco, 'Courier New'"
   : IS_WINDOWS
     ? "Consolas, 'Courier New'"
-    : "'Droid Sans Mono', 'monospace'";
+    : "'Droid Sans Mono'";
 
 /**
  * Monospace font stack for the terminal buffer and code-like UI.
@@ -113,6 +113,8 @@ const quote = (family: string) => `"${family.replace(/["\\]/g, "")}"`;
  * the font (issue #56).
  * They come last so they only ever draw what every face before them lacks.
  *
+ * The selected CJK family follows an explicit primary face for missing
+ * glyphs; without one, platform mono faces stay first to preserve Latin cells.
  * `systemMono` is the face fontconfig resolves `monospace` to on Linux (see
  * `system_monospace_family`), empty elsewhere. It leads the default faces:
  * WebKitGTK can resolve the stack's tail to different faces for xterm's
@@ -124,17 +126,26 @@ export const fontStack = (
   family: string,
   symbols: readonly string[] = [],
   systemMono = "",
+  cjkFamily = "",
 ): string => {
   const chosen = family.trim();
-  const front = chosen ? `${quote(chosen)}, ` : "";
-  if (role === "ui") return `${front}${UI_FONT_FAMILY}`;
+  if (role === "ui") {
+    return `${chosen ? `${quote(chosen)}, ` : ""}${UI_FONT_FAMILY}`;
+  }
+
   const system = systemMono.trim();
-  const named = system && system !== chosen ? `${quote(system)}, ` : "";
+  const cjk = cjkFamily.trim();
+  const namedSystem =
+    system && system !== chosen && system !== cjk ? quote(system) : "";
+  const namedCjk =
+    cjk && cjk !== chosen && cjk !== system ? quote(cjk) : "";
+  const base = chosen
+    ? [quote(chosen), namedCjk, namedSystem, MONO_FACES]
+    : [namedSystem, MONO_FACES, namedCjk];
   const fallbacks = symbols
-    .filter((name) => name !== chosen && name !== system)
-    .map((name) => `, ${quote(name)}`)
-    .join("");
-  return `${front}${named}${MONO_FACES}${fallbacks}, monospace`;
+    .filter((name) => name !== chosen && name !== system && name !== cjk)
+    .map(quote);
+  return [...base.filter(Boolean), ...fallbacks, "monospace"].join(", ");
 };
 
 /** Publishes both stacks as CSS variables; xterm reads its own from here. */
@@ -143,11 +154,12 @@ export function applyFonts(
   uiFamily = "",
   symbols: readonly string[] = [],
   systemMono = "",
+  cjkFamily = "",
   root: HTMLElement = document.documentElement,
 ) {
   root.style.setProperty(
     "--font-mono",
-    fontStack("mono", monoFamily, symbols, systemMono),
+    fontStack("mono", monoFamily, symbols, systemMono, cjkFamily),
   );
   root.style.setProperty("--font-ui", fontStack("ui", uiFamily));
 }

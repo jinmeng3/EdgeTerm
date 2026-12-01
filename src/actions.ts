@@ -133,6 +133,7 @@ export async function ensureController(
       useStore.getState().bufferFontFamily,
       useStore.getState().symbolFontFamilies,
       useStore.getState().systemMonoFamily,
+      useStore.getState().bufferCjkFontFamily,
     ),
   );
   controller.setSuggestions(useStore.getState().suggestionsEnabled);

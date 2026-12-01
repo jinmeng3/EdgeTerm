@@ -45,6 +45,26 @@ describe("fontStack", () => {
     );
   });
 
+  it("uses a separate CJK fallback after a chosen English family", () => {
+    expect(
+      fontStack(
+        "mono",
+        "JetBrains Mono",
+        ["Symbols Nerd Font"],
+        "Ubuntu Sans Mono",
+        "Noto Sans SC",
+      ),
+    ).toBe(
+      `"JetBrains Mono", "Noto Sans SC", "Ubuntu Sans Mono", Menlo, Monaco, 'Courier New', "Symbols Nerd Font", monospace`,
+    );
+  });
+
+  it("keeps platform monospace faces first without an English selection", () => {
+    expect(fontStack("mono", "", [], "", "Noto Sans SC")).toBe(
+      `Menlo, Monaco, 'Courier New', "Noto Sans SC", monospace`,
+    );
+  });
+
   it("falls back to the icon families before the generic family", () => {
     expect(fontStack("mono", "", ["Symbols Nerd Font", "MesloLGS NF"])).toBe(
       "Menlo, Monaco, 'Courier New', \"Symbols Nerd Font\", \"MesloLGS NF\", monospace",

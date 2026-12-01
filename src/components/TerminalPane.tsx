@@ -122,6 +122,7 @@ export function TerminalHost({
   const gutterMode = useStore((s) => s.gutterMode);
   const bufferFontSize = useStore((s) => s.bufferFontSize);
   const bufferFontFamily = useStore((s) => s.bufferFontFamily);
+  const bufferCjkFontFamily = useStore((s) => s.bufferCjkFontFamily);
   const symbolFontFamilies = useStore((s) => s.symbolFontFamilies);
   const systemMonoFamily = useStore((s) => s.systemMonoFamily);
   const terminalScrollback = useStore((s) => s.terminalScrollback);
@@ -279,9 +280,16 @@ export function TerminalHost({
         bufferFontFamily,
         symbolFontFamilies,
         systemMonoFamily,
+        bufferCjkFontFamily,
       ),
     );
-  }, [bufferFontFamily, symbolFontFamilies, systemMonoFamily, terminal]);
+  }, [
+    bufferFontFamily,
+    bufferCjkFontFamily,
+    symbolFontFamilies,
+    systemMonoFamily,
+    terminal,
+  ]);
 
   useEffect(() => {
     terminal?.setScrollback(terminalScrollback);

@@ -164,6 +164,7 @@ const PANEL_FONT_SIZE_KEY = "edgeterm.panelFontSize";
 const BUFFER_FONT_SIZE_KEY = "edgeterm.bufferFontSize";
 const PANEL_FONT_FAMILY_KEY = "edgeterm.panelFontFamily";
 const BUFFER_FONT_FAMILY_KEY = "edgeterm.bufferFontFamily";
+const BUFFER_CJK_FONT_FAMILY_KEY = "edgeterm.bufferCjkFontFamily";
 const TERMINAL_SCROLLBACK_KEY = "edgeterm.terminalScrollback";
 const GUTTER_MODE_KEY = "edgeterm.gutterMode";
 const LANGUAGE_KEY = "edgeterm.language";
@@ -522,8 +523,10 @@ export interface AppSettings {
   bufferFontSize: number;
   /** Interface font family; empty means the platform default stack. */
   panelFontFamily: string;
-  /** Terminal font family; empty means the platform default stack. */
+  /** Primary/English terminal font family; empty uses platform defaults. */
   bufferFontFamily: string;
+  /** CJK fallback font family; empty uses the platform fallback stack. */
+  bufferCjkFontFamily: string;
   terminalScrollback: number;
   cursorStyle: CursorStyle;
   cursorBlink: boolean;
@@ -565,6 +568,7 @@ interface AppStore {
   bufferFontSize: number;
   panelFontFamily: string;
   bufferFontFamily: string;
+  bufferCjkFontFamily: string;
   /**
    * Installed families the terminal stack falls back to for Nerd Font icons
    * (see `symbolFallbacks`). Read off the machine after start-up, never
@@ -730,6 +734,7 @@ interface AppStore {
   setBufferFontSize: (size: number) => void;
   setPanelFontFamily: (family: string) => void;
   setBufferFontFamily: (family: string) => void;
+  setBufferCjkFontFamily: (family: string) => void;
   setSymbolFontFamilies: (families: string[]) => void;
   setSystemMonoFamily: (family: string) => void;
   setTerminalScrollback: (rows: number) => void;
@@ -1028,6 +1033,7 @@ export const useStore = create<AppStore>((set, get) => ({
   bufferFontSize: loadFontSize(BUFFER_FONT_SIZE_KEY, BUFFER_FONT_SIZE),
   panelFontFamily: loadFontFamily(PANEL_FONT_FAMILY_KEY),
   bufferFontFamily: loadFontFamily(BUFFER_FONT_FAMILY_KEY),
+  bufferCjkFontFamily: loadFontFamily(BUFFER_CJK_FONT_FAMILY_KEY),
   symbolFontFamilies: [],
   systemMonoFamily: "",
   terminalScrollback: loadScrollback(),
@@ -1511,6 +1517,12 @@ export const useStore = create<AppStore>((set, get) => ({
     saveFontFamily(BUFFER_FONT_FAMILY_KEY, bufferFontFamily);
   },
 
+  setBufferCjkFontFamily(family) {
+    const bufferCjkFontFamily = normalizeFontFamily(family);
+    set({ bufferCjkFontFamily });
+    saveFontFamily(BUFFER_CJK_FONT_FAMILY_KEY, bufferCjkFontFamily);
+  },
+
   setSymbolFontFamilies(families) {
     // The dialog rescans on every open; finding the same families keeps the
     // same array, so nothing keyed on it re-renders.
@@ -1612,6 +1624,7 @@ export const useStore = create<AppStore>((set, get) => ({
       bufferFontSize: BUFFER_FONT_SIZE.default,
       panelFontFamily: "",
       bufferFontFamily: "",
+      bufferCjkFontFamily: "",
       terminalScrollback: TERMINAL_SCROLLBACK.default,
       cursorStyle: "block",
       cursorBlink: true,
@@ -1630,6 +1643,7 @@ export const useStore = create<AppStore>((set, get) => ({
       localStorage.removeItem(BUFFER_FONT_SIZE_KEY);
       localStorage.removeItem(PANEL_FONT_FAMILY_KEY);
       localStorage.removeItem(BUFFER_FONT_FAMILY_KEY);
+      localStorage.removeItem(BUFFER_CJK_FONT_FAMILY_KEY);
       localStorage.removeItem(TERMINAL_SCROLLBACK_KEY);
       localStorage.removeItem(CURSOR_STYLE_KEY);
       localStorage.removeItem(CURSOR_BLINK_KEY);
@@ -1662,6 +1676,7 @@ export const useStore = create<AppStore>((set, get) => ({
       bufferFontSize: state.bufferFontSize,
       panelFontFamily: state.panelFontFamily,
       bufferFontFamily: state.bufferFontFamily,
+      bufferCjkFontFamily: state.bufferCjkFontFamily,
       terminalScrollback: state.terminalScrollback,
       cursorStyle: state.cursorStyle,
       cursorBlink: state.cursorBlink,
@@ -1708,6 +1723,9 @@ export const useStore = create<AppStore>((set, get) => ({
     }
     if (typeof values.bufferFontFamily === "string") {
       state.setBufferFontFamily(values.bufferFontFamily);
+    }
+    if (typeof values.bufferCjkFontFamily === "string") {
+      state.setBufferCjkFontFamily(values.bufferCjkFontFamily);
     }
     if (typeof values.terminalScrollback === "number") {
       state.setTerminalScrollback(values.terminalScrollback);

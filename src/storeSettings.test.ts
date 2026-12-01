@@ -60,6 +60,31 @@ describe("cursor settings", () => {
   });
 });
 
+describe("terminal font settings", () => {
+  it("persists and round-trips the Chinese font family", () => {
+    useStore.getState().setBufferCjkFontFamily("Noto Sans SC");
+    expect(localStorage.getItem("edgeterm.bufferCjkFontFamily")).toBe(
+      "Noto Sans SC",
+    );
+
+    const exported = useStore.getState().exportSettings();
+    expect(exported.bufferCjkFontFamily).toBe("Noto Sans SC");
+
+    useStore.getState().resetSettings();
+    expect(useStore.getState().bufferCjkFontFamily).toBe("");
+    expect(localStorage.getItem("edgeterm.bufferCjkFontFamily")).toBeNull();
+
+    useStore.getState().applySettings(exported);
+    expect(useStore.getState().bufferCjkFontFamily).toBe("Noto Sans SC");
+    useStore.getState().applySettings({
+      bufferCjkFontFamily: "Source Han Sans SC",
+    });
+    expect(useStore.getState().bufferCjkFontFamily).toBe("Source Han Sans SC");
+    useStore.getState().applySettings({ bufferCjkFontFamily: 42 });
+    expect(useStore.getState().bufferCjkFontFamily).toBe("Source Han Sans SC");
+  });
+});
+
 describe("theme settings", () => {
   it.each(["toString", "__proto__", "constructor"])(
     "rejects inherited theme names from storage and imports: %s",

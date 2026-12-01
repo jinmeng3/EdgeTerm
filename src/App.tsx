@@ -92,12 +92,14 @@ export default function App() {
   const terminalScrollback = useStore((s) => s.terminalScrollback);
   const panelFontFamily = useStore((s) => s.panelFontFamily);
   const bufferFontFamily = useStore((s) => s.bufferFontFamily);
+  const bufferCjkFontFamily = useStore((s) => s.bufferCjkFontFamily);
   const symbolFontFamilies = useStore((s) => s.symbolFontFamilies);
   const systemMonoFamily = useStore((s) => s.systemMonoFamily);
   const setPanelFontSize = useStore((s) => s.setPanelFontSize);
   const setBufferFontSize = useStore((s) => s.setBufferFontSize);
   const setPanelFontFamily = useStore((s) => s.setPanelFontFamily);
   const setBufferFontFamily = useStore((s) => s.setBufferFontFamily);
+  const setBufferCjkFontFamily = useStore((s) => s.setBufferCjkFontFamily);
   const setTerminalScrollback = useStore((s) => s.setTerminalScrollback);
   const cursorStyle = useStore((s) => s.cursorStyle);
   const cursorBlink = useStore((s) => s.cursorBlink);
@@ -255,8 +257,15 @@ export default function App() {
       panelFontFamily,
       symbolFontFamilies,
       systemMonoFamily,
+      bufferCjkFontFamily,
     );
-  }, [bufferFontFamily, panelFontFamily, symbolFontFamilies, systemMonoFamily]);
+  }, [
+    bufferFontFamily,
+    bufferCjkFontFamily,
+    panelFontFamily,
+    symbolFontFamilies,
+    systemMonoFamily,
+  ]);
 
   useEffect(() => {
     const unlisten = api.onSessionOutput(({ id, data }) => {
@@ -695,6 +704,7 @@ export default function App() {
           bufferFontSize={bufferFontSize}
           panelFontFamily={panelFontFamily}
           bufferFontFamily={bufferFontFamily}
+          bufferCjkFontFamily={bufferCjkFontFamily}
           terminalScrollback={terminalScrollback}
           cursorStyle={cursorStyle}
           cursorBlink={cursorBlink}
@@ -703,6 +713,7 @@ export default function App() {
             setBufferFontSize(settings.bufferFontSize);
             setPanelFontFamily(settings.panelFontFamily);
             setBufferFontFamily(settings.bufferFontFamily);
+            setBufferCjkFontFamily(settings.bufferCjkFontFamily);
             setTerminalScrollback(settings.terminalScrollback);
             setCursorStyle(settings.cursorStyle);
             setCursorBlink(settings.cursorBlink);

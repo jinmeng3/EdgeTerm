@@ -8,13 +8,14 @@ import { useStore } from "./store";
 import "./styles.css";
 
 // The default stacks are picked per platform in fonts.ts (VS Code's editor
-// and UI defaults) and the user may put a family of their own in front;
-// publish both as --font-mono / --font-ui so CSS and xterm agree on one
-// value. Applied before the first render, so the page never paints a frame
-// in a font the user replaced.
+// and UI defaults), and separate English/CJK families can be selected.
+// Publish both stacks before the first render so CSS and xterm start in sync.
 applyFonts(
   useStore.getState().bufferFontFamily,
   useStore.getState().panelFontFamily,
+  [],
+  "",
+  useStore.getState().bufferCjkFontFamily,
 );
 
 // The WebView's native context menu exposes a Reload action. Reloading only
