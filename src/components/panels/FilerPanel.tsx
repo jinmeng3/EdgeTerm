@@ -1189,6 +1189,7 @@ export function FilerPanel() {
       ? [
           {
             label: "Calculate Size",
+            icon: "pie-chart" as const,
             disabled: busy || calculatingSize,
             action: () => void calculateEntrySize(entry),
           },

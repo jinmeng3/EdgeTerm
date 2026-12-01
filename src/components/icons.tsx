@@ -19,6 +19,7 @@ import close from "@vscode/codicons/src/icons/close.svg?raw";
 import cloudDownload from "@vscode/codicons/src/icons/cloud-download.svg?raw";
 import cloudUpload from "@vscode/codicons/src/icons/cloud-upload.svg?raw";
 import copy from "@vscode/codicons/src/icons/copy.svg?raw";
+import pieChart from "@vscode/codicons/src/icons/pie-chart.svg?raw";
 import debugStop from "@vscode/codicons/src/icons/debug-stop.svg?raw";
 import edit from "@vscode/codicons/src/icons/edit.svg?raw";
 import error from "@vscode/codicons/src/icons/error.svg?raw";
@@ -72,6 +73,7 @@ const SVGS = {
   "cloud-download": cloudDownload,
   "cloud-upload": cloudUpload,
   copy,
+  "pie-chart": pieChart,
   "debug-stop": debugStop,
   edit,
   error,
