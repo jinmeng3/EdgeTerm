@@ -60,7 +60,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQzQkI2OTcxQzI3QjE1MkYKUldRdkZYdkNjV203MDV1TGsyMXplU2tyb2VZUzl0bEpMOFlWeWZzVCtsQ2tFeGkrNkpkZ29VRDUK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUyRDIyMjU3QUVFRERCMEEKUldRSzIrMnVWeUxTNHZOMDRiSHZ1emxkdHQ0cG8yeHFhNWNSZkJxQU1wMEQzdW4xTTZRQ3FGTlAK",
       "endpoints": [
         "https://github.com/jinmeng3/EdgeTerm/releases/latest/download/latest.json"
       ],
