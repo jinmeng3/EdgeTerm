@@ -2,16 +2,16 @@ use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 
-use crate::commands::{
-    read_app_data, zmodem_create_file, zmodem_file_info, zmodem_finish_file, zmodem_read_chunk,
-    zmodem_write_chunk,
-};
 use crate::fs_local;
 use crate::model::{
     split_command_line, AppData, AuthKind, CommandScope, FileEntry, LineEnding, SavedCommand,
     SessionGroup, SessionKind, SessionProfile, Theme, APP_DATA_APP, APP_DATA_EXTENSION,
     APP_DATA_FORMAT,
 };
+use crate::native_file_io::{
+    zmodem_create_file, zmodem_file_info, zmodem_finish_file, zmodem_read_chunk, zmodem_write_chunk,
+};
+use crate::native_services::read_app_data;
 use crate::session::{join_remote, sort_entries, TransferProgress};
 use crate::ssh_config::{self, SshConfigEntry};
 use crate::store::{
@@ -27,8 +27,9 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 /// A progress channel for tests that only care about the result.
-fn silent_progress() -> tauri::ipc::Channel<TransferProgress> {
-    tauri::ipc::Channel::new(|_| Ok(()))
+fn silent_progress() -> tokio::sync::mpsc::UnboundedSender<TransferProgress> {
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    sender
 }
 
 #[test]
@@ -1015,25 +1016,25 @@ fn data_files_are_recognised_by_extension_and_contents() {
     // Right contents, wrong name: refused before the file is even read.
     let json = dir.join("backup.json");
     std::fs::write(&json, &valid).expect("write json");
-    let error = read_app_data(json.display().to_string()).expect_err("json refused");
+    let error = read_app_data(&json.display().to_string()).expect_err("json refused");
     assert!(error.to_string().contains(".edgeterm"), "{error}");
 
     // Right name, wrong contents.
     let garbage = dir.join("garbage.edgeterm");
     std::fs::write(&garbage, "not json").expect("write garbage");
-    assert!(read_app_data(garbage.display().to_string()).is_err());
+    assert!(read_app_data(&garbage.display().to_string()).is_err());
     let foreign = dir.join("foreign.edgeterm");
     std::fs::write(&foreign, r#"{"app":"Other","format":1}"#).expect("write foreign");
-    assert!(read_app_data(foreign.display().to_string()).is_err());
+    assert!(read_app_data(&foreign.display().to_string()).is_err());
     let missing = dir.join("missing.edgeterm");
-    assert!(read_app_data(missing.display().to_string()).is_err());
+    assert!(read_app_data(&missing.display().to_string()).is_err());
 
     // Right name and contents; a password smuggled into the file is dropped.
     let good = dir.join("backup.edgeterm");
     let smuggled = valid.replace("\"password\":null", "\"password\":\"x\"");
     assert_ne!(smuggled, valid, "the snapshot serialises an empty password");
     std::fs::write(&good, smuggled).expect("write");
-    let data = read_app_data(good.display().to_string()).expect("read");
+    let data = read_app_data(&good.display().to_string()).expect("read");
     assert_eq!(data.app, APP_DATA_APP);
     assert_eq!(data.profiles.len(), 1);
     assert!(data.profiles[0].password.is_none());
@@ -1791,7 +1792,10 @@ fn single_file_portable_executable_creates_its_data_directory() {
     let portable_exe = portable_dir.join("EdgeTerm_1.0.8_x64-portable.exe");
     let data_dir = portable_dir.join("data");
 
-    assert_eq!(portable_data_dir_for_executable(&portable_exe), Some(data_dir.clone()));
+    assert_eq!(
+        portable_data_dir_for_executable(&portable_exe),
+        Some(data_dir.clone())
+    );
     assert!(data_dir.is_dir());
 
     let installed_dir = temp_dir("installed-exe");

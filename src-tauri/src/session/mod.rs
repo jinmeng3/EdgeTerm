@@ -12,32 +12,39 @@ pub mod transfer;
 
 use std::collections::HashMap;
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use encoding_rs::Encoding;
 use parking_lot::Mutex;
 use serde::Serialize;
-use tauri::{ipc::Channel, AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot};
 
 use self::recording::Recorder;
 use self::transfer::CancelFlag;
 use crate::error::{AppError, Result};
-use crate::model::{DirListing, FileEntry, SessionInfo, SessionKind, SessionProfile};
+use crate::model::{AuthPrompt, DirListing, FileEntry, SessionInfo, SessionKind, SessionProfile};
 
-pub const EVENT_OUTPUT: &str = "session:output";
-pub const EVENT_STATE: &str = "session:state";
+/// Events produced by native session workers for the frontend.
+#[derive(Debug)]
+pub enum SessionEvent {
+    Output {
+        id: String,
+        data: Vec<u8>,
+    },
+    State {
+        id: String,
+        state: String,
+        message: Option<String>,
+    },
+    AuthPrompt(AuthPrompt),
+}
 
+pub type SessionEventSender = mpsc::UnboundedSender<SessionEvent>;
+pub type TransferProgressSender = mpsc::UnboundedSender<TransferProgress>;
 pub enum SftpRequest {
     Home,
     List {
         path: String,
     },
-    DirectorySizes {
-        path: String,
-    },
-    Canonicalize {
-        path: String,
-    },
+    DirectorySizes { path: String },
     Mkdir {
         path: String,
     },
@@ -56,7 +63,7 @@ pub enum SftpRequest {
     Download {
         remote: String,
         local: String,
-        progress: Channel<TransferProgress>,
+        progress: TransferProgressSender,
         /// Raised by `cancel_transfer` and polled between chunks; a copy
         /// that stops on it leaves no half-written file behind.
         cancel: CancelFlag,
@@ -64,19 +71,19 @@ pub enum SftpRequest {
     DownloadDirectory {
         remote: String,
         local: String,
-        progress: Channel<TransferProgress>,
+        progress: TransferProgressSender,
         cancel: CancelFlag,
     },
     Upload {
         local: String,
         remote: String,
-        progress: Channel<TransferProgress>,
+        progress: TransferProgressSender,
         cancel: CancelFlag,
     },
     UploadDirectory {
         local: String,
         remote: String,
-        progress: Channel<TransferProgress>,
+        progress: TransferProgressSender,
         cancel: CancelFlag,
     },
 }
@@ -84,7 +91,7 @@ pub enum SftpRequest {
 #[derive(Debug)]
 pub enum SftpResponse {
     Listing(DirListing),
-    DirectorySizes(std::collections::HashMap<String, u64>),
+    DirectorySizes(HashMap<String, u64>),
     Path(String),
     Done,
 }
@@ -144,14 +151,6 @@ impl SessionManager {
 
     pub fn remove(&self, id: &str) -> Option<SessionHandle> {
         self.sessions.lock().remove(id)
-    }
-
-    pub fn list(&self) -> Vec<SessionInfo> {
-        self.sessions
-            .lock()
-            .values()
-            .map(|h| h.info.clone())
-            .collect()
     }
 
     pub fn send(&self, id: &str, cmd: SessionCommand) -> Result<()> {
@@ -214,51 +213,18 @@ impl SessionManager {
 
 // --- events -----------------------------------------------------------------
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OutputEvent {
-    id: String,
-    /// base64 so that multi-byte UTF-8 sequences split across reads survive the
-    /// trip intact; the frontend feeds the raw bytes straight into xterm.js.
-    data: String,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StateEvent {
-    id: String,
-    state: String,
-    message: Option<String>,
-}
-
-pub fn emit_output(app: &AppHandle, id: &str, bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    let _ = app.emit(
-        EVENT_OUTPUT,
-        OutputEvent {
-            id: id.to_string(),
-            data: B64.encode(bytes),
-        },
-    );
-}
-
 /// Reports a change the session went through on its own: it came up, or the
 /// peer / device / shell ended it. A close the frontend requested through
 /// `close_session` is deliberately *not* reported: the frontend records that
 /// state itself when the command returns, and it may reconnect under the
 /// same session id right away, so a late "closed" from the old session would
 /// otherwise be taken for the new one going down.
-pub fn emit_state(app: &AppHandle, id: &str, state: &str, message: Option<String>) {
-    let _ = app.emit(
-        EVENT_STATE,
-        StateEvent {
-            id: id.to_string(),
-            state: state.to_string(),
-            message,
-        },
-    );
+pub fn emit_state(events: &SessionEventSender, id: &str, state: &str, message: Option<String>) {
+    let _ = events.send(SessionEvent::State {
+        id: id.to_string(),
+        state: state.to_string(),
+        message,
+    });
 }
 
 /// Coalesces small writes so a flood of output does not turn into a flood of
@@ -266,7 +232,7 @@ pub fn emit_state(app: &AppHandle, id: &str, state: &str, message: Option<String
 /// Every byte pushed also goes to the session's recording, when the profile
 /// asked for one (see `recording`); dropping the pump ends the recording.
 pub struct OutputPump {
-    app: AppHandle,
+    events: SessionEventSender,
     id: String,
     buf: Vec<u8>,
     recorder: Option<Recorder>,
@@ -275,9 +241,9 @@ pub struct OutputPump {
 impl OutputPump {
     const MAX: usize = 64 * 1024;
 
-    pub fn new(app: AppHandle, id: String, recorder: Option<Recorder>) -> Self {
+    pub fn new(events: SessionEventSender, id: String, recorder: Option<Recorder>) -> Self {
         Self {
-            app,
+            events,
             id,
             buf: Vec::with_capacity(8192),
             recorder,
@@ -302,8 +268,11 @@ impl OutputPump {
         if self.buf.is_empty() {
             return;
         }
-        emit_output(&self.app, &self.id, &self.buf);
-        self.buf.clear();
+        let data = std::mem::replace(&mut self.buf, Vec::with_capacity(8192));
+        let _ = self.events.send(SessionEvent::Output {
+            id: self.id.clone(),
+            data,
+        });
     }
 }
 

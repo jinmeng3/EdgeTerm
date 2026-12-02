@@ -9,7 +9,6 @@ use std::time::{Duration, Instant, SystemTime};
 use suppaftp::list::File as FtpFile;
 use suppaftp::types::FileType;
 use suppaftp::{FtpError, FtpStream, Mode, Status};
-use tauri::AppHandle;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::transfer::{
@@ -18,7 +17,7 @@ use super::transfer::{
 };
 use super::{
     emit_state, join_remote, sort_entries, SessionCommand, SftpRequest, SftpResponse,
-    TransferProgress,
+    TransferProgress, TransferProgressSender,
 };
 use crate::error::{err, AppError, Result};
 use crate::model::{DirListing, FileEntry, SessionProfile};
@@ -52,7 +51,7 @@ impl FtpConnection {
 
 /// Establishes a standard, passive-mode FTP connection. It runs on a blocking
 /// worker before the session owner thread is started so DNS, the welcome
-/// response, and authentication never block Tauri's async runtime.
+/// response, and authentication never block the Tokio runtime.
 pub fn connect(profile: &SessionProfile) -> Result<FtpConnection> {
     let host = profile
         .host
@@ -315,7 +314,7 @@ fn configure_socket(stream: &TcpStream) -> std::io::Result<()> {
 /// FTP has no interactive terminal. The single owner thread serializes all
 /// control-channel and data-channel commands for the dedicated FTP file pane.
 pub fn spawn(
-    app: AppHandle,
+    events: super::SessionEventSender,
     id: String,
     mut connection: FtpConnection,
     mut rx: UnboundedReceiver<SessionCommand>,
@@ -352,7 +351,7 @@ pub fn spawn(
             // `emit_state`. The channel closing without a Close command means
             // the whole manager is gone, and nobody is listening either.
             if !close_requested {
-                emit_state(&app, &id, "closed", None);
+                emit_state(&events, &id, "closed", None);
             }
         })
         .map_err(err)?;
@@ -362,11 +361,8 @@ pub fn spawn(
 fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpResponse> {
     match request {
         SftpRequest::Home => Ok(SftpResponse::Path(connection.home.clone())),
-        SftpRequest::Canonicalize { path } => Ok(SftpResponse::Path(canonicalize(
-            &mut connection.stream,
-            &path,
-        )?)),
         SftpRequest::List { path } => list_directory(connection, &path).map(SftpResponse::Listing),
+        SftpRequest::DirectorySizes { .. } => Err(AppError::new("Directory size calculation requires SFTP")),
         SftpRequest::Mkdir { path } => {
             connection.stream.mkdir(path)?;
             Ok(SftpResponse::Done)
@@ -429,20 +425,6 @@ fn run_ftp(connection: &mut FtpConnection, request: SftpRequest) -> Result<SftpR
             upload_directory(connection, &local, &remote, &progress, &cancel)?;
             Ok(SftpResponse::Done)
         }
-        SftpRequest::DirectorySizes { .. } => Err(AppError::new(
-            "directory size is only supported for SSH sessions",
-        )),
-    }
-}
-
-fn canonicalize(ftp: &mut FtpStream, path: &str) -> Result<String> {
-    let original = ftp.pwd()?;
-    ftp.cwd(if path.is_empty() { "." } else { path })?;
-    let resolved = ftp.pwd();
-    let restore = ftp.cwd(&original);
-    match (resolved, restore) {
-        (Ok(path), Ok(())) => Ok(path),
-        (Err(error), _) | (_, Err(error)) => Err(error.into()),
     }
 }
 
@@ -603,7 +585,7 @@ fn download_file(
     ftp: &mut FtpStream,
     remote: &str,
     local: &str,
-    progress: &tauri::ipc::Channel<TransferProgress>,
+    progress: &TransferProgressSender,
     cancel: &CancelFlag,
 ) -> Result<()> {
     let total = ftp.size(remote).unwrap_or(0) as u64;
@@ -629,7 +611,7 @@ fn download_directory(
     connection: &mut FtpConnection,
     remote: &str,
     local: &str,
-    progress: &tauri::ipc::Channel<TransferProgress>,
+    progress: &TransferProgressSender,
     cancel: &CancelFlag,
 ) -> Result<()> {
     let local_root = PathBuf::from(local);
@@ -743,7 +725,7 @@ fn upload_file(
     ftp: &mut FtpStream,
     local: &str,
     remote: &str,
-    progress: &tauri::ipc::Channel<TransferProgress>,
+    progress: &TransferProgressSender,
     cancel: &CancelFlag,
 ) -> Result<()> {
     let metadata = std::fs::metadata(local)?;
@@ -768,7 +750,7 @@ fn upload_directory(
     connection: &mut FtpConnection,
     local: &str,
     remote: &str,
-    progress: &tauri::ipc::Channel<TransferProgress>,
+    progress: &TransferProgressSender,
     cancel: &CancelFlag,
 ) -> Result<()> {
     // Same shape as the download: a metadata-only plan first so progress
@@ -870,11 +852,7 @@ where
     }
 }
 
-fn report_transfer_progress(
-    progress: &tauri::ipc::Channel<TransferProgress>,
-    transferred: u64,
-    total: u64,
-) {
+fn report_transfer_progress(progress: &TransferProgressSender, transferred: u64, total: u64) {
     let _ = progress.send(TransferProgress { transferred, total });
 }
 

@@ -1,15 +1,16 @@
-use std::fs::{DirEntry, FileType, Metadata};
-use std::io;
+use std::fs::{DirEntry, File, FileType, Metadata};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tauri::ipc::Channel;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::error::{AppError, Result};
 use crate::model::{DirListing, FileEntry, LocalCopySummary};
 use crate::session::sort_entries;
 use crate::session::transfer::{
-    ensure_local_directory, safe_local_child, validate_local_file_target, ProgressReporter,
+    ensure_local_directory, safe_local_child, validate_local_file_target, CancelFlag,
+    LocalDownloadTemp, ProgressReporter,
 };
 use crate::session::TransferProgress;
 
@@ -232,8 +233,7 @@ mod drives {
         GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     };
     use windows_sys::Win32::System::WindowsProgramming::{
-        DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE,
-        DRIVE_REMOVABLE,
+        DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
     };
 
     use crate::model::FileEntry;
@@ -324,14 +324,6 @@ mod drives {
     }
 }
 
-/// Follows symlinks, matching how the local listing classifies entries, so a
-/// dropped link to a folder is uploaded as that folder.
-pub fn is_directory(path: &str) -> bool {
-    std::fs::metadata(expand_tilde(path))
-        .map(|metadata| metadata.is_dir())
-        .unwrap_or(false)
-}
-
 pub fn mkdir(path: &str) -> Result<()> {
     std::fs::create_dir(path)?;
     Ok(())
@@ -384,10 +376,29 @@ struct CopyPlan {
 /// Dropping an item on the folder it already lives in is not an error; those
 /// files are counted as skipped, because copying a path onto itself would
 /// truncate it.
+#[cfg(test)]
 pub fn copy_into(
     source: &str,
     destination: &str,
-    progress: &Channel<TransferProgress>,
+    progress: &UnboundedSender<TransferProgress>,
+) -> Result<LocalCopySummary> {
+    copy_into_inner(source, destination, progress, None)
+}
+
+pub fn copy_into_cancellable(
+    source: &str,
+    destination: &str,
+    progress: &UnboundedSender<TransferProgress>,
+    cancel: &CancelFlag,
+) -> Result<LocalCopySummary> {
+    copy_into_inner(source, destination, progress, Some(cancel))
+}
+
+fn copy_into_inner(
+    source: &str,
+    destination: &str,
+    progress: &UnboundedSender<TransferProgress>,
+    cancel: Option<&CancelFlag>,
 ) -> Result<LocalCopySummary> {
     let source = PathBuf::from(source);
     let destination = PathBuf::from(destination);
@@ -397,9 +408,6 @@ pub fn copy_into(
         .ok_or_else(|| AppError::new(format!("{} has no name to copy under", source.display())))?
         .to_owned();
     let target = safe_local_child(&destination, &name)?;
-
-    // A destination inside the source would have the walk descend into the
-    // copy it is making.
     if let (Ok(from), Ok(into)) = (
         std::fs::canonicalize(&source),
         std::fs::canonicalize(&destination),
@@ -411,8 +419,7 @@ pub fn copy_into(
             )));
         }
     }
-
-    run_copy(plan_copy(&source, &target)?, progress)
+    run_copy(plan_copy(&source, &target)?, progress, cancel)
 }
 
 /// Walks `source` and maps every regular file and sub-folder onto `target`.
@@ -487,7 +494,11 @@ fn plan_copy(source: &Path, target: &Path) -> Result<CopyPlan> {
     Ok(plan)
 }
 
-fn run_copy(plan: CopyPlan, progress: &Channel<TransferProgress>) -> Result<LocalCopySummary> {
+fn run_copy(
+    plan: CopyPlan,
+    progress: &UnboundedSender<TransferProgress>,
+    cancel: Option<&CancelFlag>,
+) -> Result<LocalCopySummary> {
     let mut reporter = ProgressReporter::begin(progress, plan.total);
     for directory in &plan.directories {
         ensure_local_directory(directory)?;
@@ -496,15 +507,14 @@ fn run_copy(plan: CopyPlan, progress: &Channel<TransferProgress>) -> Result<Loca
     let mut summary = LocalCopySummary::default();
     let mut copied = 0u64;
     for job in &plan.files {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         if same_path(&job.source, &job.target) {
             summary.skipped += 1;
         } else {
             validate_local_file_target(&job.target)?;
-            // `fs::copy` streams through the OS (a clone on APFS, a reflink
-            // on Btrfs) and carries the permission bits over, so nothing here
-            // holds a file in memory. Progress is per file, which is as fine
-            // as a local copy needs.
-            std::fs::copy(&job.source, &job.target)?;
+            copied += copy_file_cancellable(&job.source, &job.target, cancel)?;
             summary.files += 1;
         }
         copied += job.size;
@@ -512,6 +522,39 @@ fn run_copy(plan: CopyPlan, progress: &Channel<TransferProgress>) -> Result<Loca
     }
     reporter.finish(copied);
     Ok(summary)
+}
+
+const COPY_CHUNK_SIZE: usize = 64 * 1024;
+
+fn copy_file_cancellable(source: &Path, target: &Path, cancel: Option<&CancelFlag>) -> Result<u64> {
+    let mut input = File::open(source)?;
+    let permissions = input.metadata()?.permissions();
+    let (temporary, mut output) = LocalDownloadTemp::create(target)?;
+    let mut buffer = [0u8; COPY_CHUNK_SIZE];
+    let mut copied = 0u64;
+    loop {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+        copied += read as u64;
+    }
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
+    output.flush()?;
+    output.sync_all()?;
+    drop(output);
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
+    temporary.commit(target)?;
+    std::fs::set_permissions(target, permissions)?;
+    Ok(copied)
 }
 
 /// Whether two paths name the same existing file. A target that does not
@@ -548,6 +591,20 @@ pub fn drag_staging_path(name: &str) -> Result<PathBuf> {
     let dir = drag_root().join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&dir)?;
     safe_local_child(&dir, name)
+}
+
+/// Removes one staged remote drag when its download or native drag startup fails.
+pub fn remove_drag_staging(path: &Path) -> Result<()> {
+    let root = std::fs::canonicalize(drag_root())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::new("invalid drag staging path"))?;
+    let parent = std::fs::canonicalize(parent)?;
+    if parent.parent() != Some(root.as_path()) {
+        return Err(AppError::new("invalid drag staging path"));
+    }
+    std::fs::remove_dir_all(parent)?;
+    Ok(())
 }
 
 fn modified_secs(meta: &std::fs::Metadata) -> Option<i64> {
@@ -589,7 +646,14 @@ mod local_tests {
         for root in ["C:", "C:\\", "c:/", "\\\\?\\D:\\"] {
             assert!(is_drive_root(root), "{root}");
         }
-        for not_root in ["C:\\Users", "/", "/home", "This PC", "\\\\server\\share", "1:"] {
+        for not_root in [
+            "C:\\Users",
+            "/",
+            "/home",
+            "This PC",
+            "\\\\server\\share",
+            "1:",
+        ] {
             assert!(!is_drive_root(not_root), "{not_root}");
         }
     }
@@ -597,7 +661,10 @@ mod local_tests {
     #[test]
     fn strips_extended_length_prefixes_from_canonical_paths() {
         let plain = |text: &str| strip_verbatim_prefix(PathBuf::from(text));
-        assert_eq!(plain("\\\\?\\C:\\Users\\me"), PathBuf::from("C:\\Users\\me"));
+        assert_eq!(
+            plain("\\\\?\\C:\\Users\\me"),
+            PathBuf::from("C:\\Users\\me")
+        );
         assert_eq!(
             plain("\\\\?\\UNC\\nas\\share"),
             PathBuf::from("\\\\nas\\share")

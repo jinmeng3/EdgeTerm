@@ -2,7 +2,7 @@
 name = "edgeterm"
 version = "1.0.11"
 default-run = "edgeterm"
-description = "EdgeTerm - a lightweight terminal, SSH, FTP and serial client built with Rust + Tauri (installer under 5 MB, fast startup)"
+description = "EdgeTerm - a lightweight terminal, SSH, FTP and serial client built with Rust"
 authors = ["EdgeTerm contributors"]
 license = "GPL-3.0-only"
 edition = "2021"
@@ -12,17 +12,15 @@ edition = "2021"
 name = "edgeterm_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
-[build-dependencies]
-tauri-build = { version = "2.7", features = [] }
-
 [dependencies]
-tauri = { version = "2.12", features = [] }
-tauri-plugin-opener = "2"
-tauri-plugin-dialog = "2"
-tauri-plugin-process = "2"
-
+eframe = "0.37"
+egui_xterm = "0.3"
+fontique = "0.11"
+rfd = "0.15"
+open = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+regex = "1"
 
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "io-util", "fs", "net", "time"] }
 
@@ -35,18 +33,13 @@ russh-sftp = "2.4"
 # 6.2.1 reads legacy LIST output as raw bytes before lossy decoding, which is
 # required for FTP servers that expose non-UTF-8 filenames.
 suppaftp = "=6.2.1"
+zmodem2 = "=0.7.1"
 encoding_rs = "0.8"
 
 portable-pty = "0.9"
 serialport = "4"
-# Lists the machine's font families for Display Settings; a WebView cannot.
-# ttf-parser is fontdb's own parser, used directly to measure advances.
-fontdb = "0.23"
-ttf-parser = { version = "0.25", default-features = false }
 
-# Starts a system drag out of the window so the Filer can hand a file to the
-# desktop or a file manager. macOS and Linux need nothing new (objc2 and gtk
-# are already in the tree through tao / wry); Windows brings its own COM
+# Starts a system drag from the native Filer. Windows brings its own COM
 # bindings for IDataObject.
 drag = "2.1.1"
 
@@ -63,7 +56,6 @@ ring = "0.17"
 notify = "8"
 
 [target."cfg(any(target_os = \"macos\", windows, target_os = \"linux\"))".dependencies]
-tauri-plugin-updater = "2.12"
 zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"] }
 futures-util = "0.3"
 minisign-verify = "0.2.5"
@@ -71,35 +63,30 @@ reqwest = { version = "0.13", default-features = false, features = ["stream"] }
 
 # Already in the tree; used directly for the pty's foreground process group
 # and a process's working directory (see `session/cwd.rs`).
+[target."cfg(target_os = \"linux\")".dependencies]
+raw-window-handle = "0.6"
+x11rb = "0.13"
+
 [target."cfg(unix)".dependencies]
 libc = "0.2"
 
-# Already in the tree through tao / wry; used directly for the user's locale
-# identifier, which picks the `LANG` a local shell starts with (see
-# `session/locale.rs`).
+# Locale identifier used to choose the `LANG` a local shell starts with
+# (see `session/locale.rs`), and native APIs for remote file promises.
 [target."cfg(target_os = \"macos\")".dependencies]
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
-
-# Already in the tree through tao / wry / drag; used directly to drag a remote
-# entry out of the window as a file promise, which is downloaded only once a
-# drop target has named the path it wants (see `file_promise.rs`).
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSOperation", "NSString", "NSURL"] }
 objc2-app-kit = { version = "0.3", features = ["block2", "NSApplication", "NSCursor", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSImage", "NSPasteboard", "NSView", "NSWindow"] }
 
 # Drive enumeration and volume labels for the Filer's "This PC" view, the
-# registry MachineGuid the credential key is bound to, and the WM_SYSCOMMAND
-# route behind the menubar's window controls (see `window_control`).
+# registry MachineGuid the credential key is bound to, and WM_SYSCOMMAND
+# handling for native window controls.
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
-# Keep 2.4.5's Windows focus handoff when a second process launches.
-tauri-plugin-single-instance = "=2.4.5"
 
-# Reads the clipboard for a paste that WebView2 refuses the page: a profile
-# that once blocked its clipboard-read prompt keeps refusing (see
-# `read_clipboard_text`).
+# Reads the clipboard for pastes the app's clipboard API refuses.
 clipboard-win = "5.4"
 
 [profile.release]

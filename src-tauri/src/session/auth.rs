@@ -12,13 +12,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 
 use crate::error::{AppError, Result};
 use crate::model::{AuthPrompt, AuthPromptField};
-
-pub const EVENT_AUTH_PROMPT: &str = "session:auth-prompt";
 
 /// How long one challenge waits for an answer. Long enough to reach for a
 /// phone, short enough that a window which will never answer — it was closed
@@ -82,9 +79,9 @@ pub struct AuthPrompter<'a> {
 }
 
 enum Sink<'a> {
-    /// Ask the user: emit the challenge and wait for `answer_auth_prompt`.
+    /// Ask the user: send the challenge and wait for `answer_auth_prompt`.
     Ui {
-        app: &'a AppHandle,
+        events: &'a super::SessionEventSender,
         prompts: &'a AuthPrompts,
     },
     /// Answer from a script instead of a user (tests only).
@@ -93,10 +90,14 @@ enum Sink<'a> {
 }
 
 impl<'a> AuthPrompter<'a> {
-    pub fn ui(app: &'a AppHandle, prompts: &'a AuthPrompts, session_id: &'a str) -> Self {
+    pub fn ui(
+        events: &'a super::SessionEventSender,
+        prompts: &'a AuthPrompts,
+        session_id: &'a str,
+    ) -> Self {
         Self {
             session_id,
-            sink: Sink::Ui { app, prompts },
+            sink: Sink::Ui { events, prompts },
         }
     }
 
@@ -112,7 +113,7 @@ impl<'a> AuthPrompter<'a> {
     /// user cancelled and the connection attempt should stop.
     pub async fn ask(&self, challenge: Challenge) -> Result<Option<Vec<String>>> {
         match self.sink {
-            Sink::Ui { app, prompts } => {
+            Sink::Ui { events, prompts } => {
                 let (id, answer) = prompts.register();
                 let prompt = AuthPrompt {
                     id: id.clone(),
@@ -123,7 +124,10 @@ impl<'a> AuthPrompter<'a> {
                     instructions: challenge.instructions,
                     prompts: challenge.prompts,
                 };
-                if app.emit(EVENT_AUTH_PROMPT, &prompt).is_err() {
+                if events
+                    .send(super::SessionEvent::AuthPrompt(prompt))
+                    .is_err()
+                {
                     prompts.forget(&id);
                     return Err(AppError::new(
                         "cannot ask for the server's verification response",

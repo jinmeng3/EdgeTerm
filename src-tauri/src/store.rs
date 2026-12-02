@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, Result};
 use crate::model::{
     AppData, AuthKind, CommandHistoryEntry, CommandScope, DataSummary, SavedCommand, SessionGroup,
-    SessionKind, SessionProfile, Theme, APP_DATA_APP, APP_DATA_EXTENSION, APP_DATA_FORMAT,
-    MAX_JUMP_HOPS,
+    SessionKind, SessionProfile, APP_DATA_APP, APP_DATA_EXTENSION, APP_DATA_FORMAT, MAX_JUMP_HOPS,
 };
+
+#[cfg(test)]
+use crate::model::Theme;
 
 const MAX_SAVED_COMMANDS: usize = 1000;
 const MAX_COMMAND_HISTORY: usize = 5000;
@@ -609,6 +611,23 @@ impl Store {
         self.command_history.lock().clone()
     }
 
+    pub(crate) fn suggest_commands(&self, input: &str, host: &str) -> Vec<String> {
+        let entries = self.command_history.lock();
+        let input_len = input.chars().count();
+        let mut matches: Vec<_> = entries.iter().filter_map(|entry| {
+            let offset = entry.command.find(input)?;
+            (entry.command.chars().take(input_len + 3).count() >= input_len + 3)
+                .then_some(((offset == 0, entry.host == host, entry.last_used), entry.command.as_str()))
+        }).collect();
+        matches.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut rows = Vec::with_capacity(8);
+        for (_, command) in matches {
+            if !rows.iter().any(|row| row == command) { rows.push(command.to_owned()); }
+            if rows.len() == 8 { break; }
+        }
+        rows
+    }
+
     pub fn record_command(&self, command: &str, host: &str) -> Result<()> {
         let command = command.trim_end();
         if command.is_empty() || command.len() > MAX_HISTORY_COMMAND_LEN {
@@ -652,6 +671,7 @@ impl Store {
 
     /// Forgets `command` on every host: suggestions are deduplicated by text,
     /// so leaving another host's copy would bring the row straight back.
+    #[cfg(test)]
     pub fn delete_command_history(&self, command: &str) -> Result<()> {
         {
             let mut entries = self.command_history.lock();
@@ -845,23 +865,20 @@ impl Store {
     }
 }
 
-/// `appearance.json`: the little the window has to know before the webview
-/// exists. Every other front-end setting lives in the webview's localStorage,
-/// which nothing can read until the webview is up — and until the page paints,
-/// the window shows the colour it was created with.
+/// `appearance.json` stores the main window's last size for the next launch.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Appearance {
+    #[cfg(test)]
     #[serde(default)]
     theme: Theme,
-    /// The main window's size when it last changed, so the next launch opens
-    /// at it (`window_state`).
+    /// The main window's size when it last changed, for a later launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window: Option<WindowGeometry>,
 }
 
-/// The main window's size, in the logical pixels `tauri.conf.json` measures
-/// it in, so a display with another scale factor gets the same apparent size.
+/// The main window's size in logical pixels, so a display with another scale
+/// factor gets the same apparent size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowGeometry {
@@ -873,21 +890,8 @@ pub struct WindowGeometry {
     pub maximized: bool,
 }
 
-/// Serializes the read-modify-write of `appearance.json`: the theme arrives
-/// from an IPC command, the window size from its own writer thread.
+/// Serializes read-modify-write operations on `appearance.json`.
 static APPEARANCE_LOCK: Mutex<()> = Mutex::new(());
-
-/// The theme the front end last applied, dark until it has said otherwise.
-/// The window is created in this theme's background colour, so a light-theme
-/// user no longer watches a dark window while the webview starts (issue #35).
-pub fn startup_theme() -> Theme {
-    startup_theme_at(&appearance_path_for(&config_path()))
-}
-
-/// Remembers the theme for the next launch.
-pub fn save_startup_theme(theme: Theme) -> Result<()> {
-    save_startup_theme_at(&appearance_path_for(&config_path()), theme)
-}
 
 /// The size the main window last had, if a launch has recorded one.
 pub fn startup_window() -> Option<WindowGeometry> {
@@ -899,10 +903,12 @@ pub fn save_window_geometry(window: WindowGeometry) -> Result<()> {
     save_window_geometry_at(&appearance_path_for(&config_path()), window)
 }
 
+#[cfg(test)]
 pub(crate) fn startup_theme_at(path: &Path) -> Theme {
     read_appearance(path).theme
 }
 
+#[cfg(test)]
 pub(crate) fn save_startup_theme_at(path: &Path, theme: Theme) -> Result<()> {
     let _guard = APPEARANCE_LOCK.lock();
     let mut appearance = read_appearance(path);
@@ -932,7 +938,7 @@ pub(crate) fn save_window_geometry_at(path: &Path, window: WindowGeometry) -> Re
     write_appearance(path, &appearance)
 }
 
-/// A missing or damaged file means the defaults: dark, and no size to restore.
+/// A missing or damaged file means there is no size to restore.
 fn read_appearance(path: &Path) -> Appearance {
     read_json(path).unwrap_or_default()
 }

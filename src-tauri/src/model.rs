@@ -437,6 +437,7 @@ pub struct DirListing {
     pub entries: Vec<FileEntry>,
 }
 
+#[cfg(test)]
 /// Metadata needed to offer a local file through ZMODEM. The file contents
 /// travel through separate bounded chunk commands so large files are never
 /// materialized in one IPC message.

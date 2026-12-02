@@ -1,0 +1,3488 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{Receiver, SendError, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use egui_xterm::{ChannelInput, CursorShape, Osc52ReadPolicy, TerminalConfig, TerminalRuntime};
+use tokio::sync::mpsc as tokio_mpsc;
+
+use crate::fs_local;
+use crate::model::{
+    AuthPrompt, DirListing, FileEntry, OpenSessionOutcome, SessionInfo, SessionProfile, Theme,
+};
+use crate::native_file_service::{self, TransferDirection};
+use crate::native_filer::{self, NativeFilerAction, NativeFilerPanel};
+use crate::native_layout::{LayoutNode, Side};
+use crate::native_preferences::NativePreferences;
+use crate::native_sender::{NativeSenderAction, NativeSenderPanel};
+use crate::native_services::{self, AppState};
+use crate::native_sessions::{NativeSessionAction, NativeSessionPanel};
+use crate::native_settings_panel::{NativeSettingsPanel, SettingsAction};
+use crate::native_theme::{apply_visuals, palette, terminal_theme};
+use crate::native_tmux::TmuxWorkspace;
+use crate::native_update::{self, UpdateCheck};
+use crate::native_update_panel::{NativeUpdatePanel, UpdateAction, UpdateOperation};
+use crate::native_zmodem::{NativeZmodemAction, ZmodemBridge};
+use crate::remote_edit::RemoteEditEvent;
+use crate::session::{
+    SessionCommand, SessionEvent, TransferProgress, TransferProgressSender,
+};
+use crate::store::{Store, WindowGeometry};
+
+#[path = "native_command.rs"]
+mod command;
+#[path = "native_completion.rs"]
+mod completion;
+#[path = "native_docks.rs"]
+mod docks;
+#[path = "native_ftp_workspace.rs"]
+mod ftp_workspace;
+#[path = "native_terminal.rs"]
+pub(crate) mod terminal;
+#[path = "native_titlebar.rs"]
+pub(crate) mod titlebar;
+#[path = "native_transfer.rs"]
+mod transfer;
+#[path = "native_workspace.rs"]
+mod workspace;
+
+use transfer::{XmodemRequest, XmodemTransfer, XmodemWriteResult};
+
+struct FilerLoadResult {
+    request: u64,
+    transfer_id: Option<String>,
+    drag_out: Option<(PathBuf, bool)>,
+    result: crate::error::Result<DirListing>,
+}
+
+enum FilerAuxResult {
+    OpenedWith(PathBuf),
+    DirectorySizes {
+        session_id: String,
+        directory: String,
+        request: u64,
+        name: String,
+        result: crate::error::Result<HashMap<String, u64>>,
+    },
+}
+
+enum FileOpener {
+    Default,
+    Application(PathBuf),
+    #[cfg(windows)]
+    SystemChooser,
+}
+
+impl FileOpener {
+    fn open(&self, path: &Path) -> std::io::Result<()> {
+        match self {
+            Self::Default => open::that(path),
+            #[cfg(windows)]
+            Self::SystemChooser => Command::new("rundll32.exe").arg("shell32.dll,OpenAs_RunDLL")
+                .arg(path).spawn().map(|_| ()),
+            Self::Application(application) => {
+                #[cfg(target_os = "macos")]
+                let mut command = Command::new("open");
+                #[cfg(not(target_os = "macos"))]
+                let mut command = Command::new(application);
+                #[cfg(target_os = "macos")]
+                command.arg("-a").arg(application);
+                command.arg(path).spawn().map(|_| ())
+            }
+        }
+    }
+}
+
+struct FilerDownloadConfirmation {
+    session_id: String,
+    files: Vec<(String, String, bool)>,
+    message: String,
+    merge: bool,
+}
+
+struct TransferProgressUpdate {
+    id: String,
+    progress: TransferProgress,
+}
+
+struct ZmodemWriteResult {
+    id: String,
+    written: usize,
+    result: Result<(), String>,
+}
+
+struct ZmodemOffer {
+    id: String,
+    name: String,
+    size: u64,
+}
+
+struct RemoteDragSource {
+    session_id: String,
+    remote_path: String,
+    is_dir: bool,
+    ended: bool,
+    pending_writes: usize,
+    expires_at: Option<Instant>,
+}
+
+struct RemoteDragResult {
+    drag_id: String,
+    token: String,
+    transfer_id: String,
+    result: Result<(), String>,
+}
+
+enum NativeUpdateResult {
+    Checked(Result<UpdateCheck, String>),
+    Applied(Result<(), String>),
+}
+
+enum FilerOperation {
+    CreateFile(String),
+    CreateFolder(String),
+    Rename(String, String),
+    Remove(String, bool),
+}
+
+/// Channel endpoints for connecting a terminal service to the native shell.
+pub struct TerminalChannels {
+    output_tx: Sender<Vec<u8>>,
+    input_rx: Receiver<Vec<u8>>,
+}
+
+impl TerminalChannels {
+    pub fn send_output(&self, bytes: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+        self.output_tx.send(bytes)
+    }
+
+    pub fn try_recv_input(&self) -> Result<Vec<u8>, TryRecvError> {
+        self.input_rx.try_recv()
+    }
+}
+
+pub fn terminal_channel_pair() -> (ChannelInput, TerminalChannels) {
+    let (output_tx, input_rx, terminal_input) = ChannelInput::duplex_pair();
+    (
+        terminal_input,
+        TerminalChannels {
+            output_tx,
+            input_rx,
+        },
+    )
+}
+
+struct NativeTerminal {
+    runtime: TerminalRuntime<ChannelInput>,
+    channels: TerminalChannels,
+    info: SessionInfo,
+    profile: SessionProfile,
+    tmux: TmuxWorkspace,
+    interaction: terminal::TerminalInteraction,
+    decoder: Option<encoding_rs::Decoder>,
+    connection: Connection,
+    events: Option<tokio_mpsc::UnboundedReceiver<SessionEvent>>,
+    files: Option<Box<ftp_workspace::FtpWorkspace>>,
+    status: String,
+    grid_size: (u16, u16),
+    config: TerminalConfig,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Connection {
+    Connecting,
+    Connected,
+    Closed,
+}
+
+struct OpenResult {
+    id: String,
+    result: crate::error::Result<OpenSessionOutcome>,
+}
+
+struct CwdQueryResult {
+    id: String,
+    result: crate::error::Result<String>,
+}
+
+pub struct NativeApp {
+    state: Arc<AppState>,
+    runtime: tokio::runtime::Runtime,
+    remote_edit_tx: tokio_mpsc::UnboundedSender<RemoteEditEvent>,
+    remote_edit_rx: tokio_mpsc::UnboundedReceiver<RemoteEditEvent>,
+    open_tx: Sender<OpenResult>,
+    open_rx: Receiver<OpenResult>,
+    profiles: Vec<SessionProfile>,
+    serial_ports: Vec<crate::model::SerialPortDesc>,
+    profile_panel: NativeSessionPanel,
+    terminals: HashMap<String, NativeTerminal>,
+    app_icon: Option<egui::TextureHandle>,
+    save_session_profile: Option<SessionProfile>,
+    terminal_order: Vec<String>,
+    active: Option<String>,
+    layout: LayoutNode,
+    active_pane: String,
+    pane_active: HashMap<String, String>,
+    pane_tabs: HashMap<String, Vec<String>>,
+    notice: Option<String>,
+    host_key_change: Option<(String, crate::model::HostKeyChange)>,
+    auth_prompts: VecDeque<(AuthPrompt, Vec<String>)>,
+    preferences: NativePreferences,
+    dock_interaction: docks::DockInteraction,
+    shortcut_dialog: Option<crate::native_shortcuts::ShortcutDialog>,
+    settings_draft: Option<NativePreferences>,
+    menu_dialog: Option<MenuDialog>,
+    close_prompt: Option<ClosePrompt>,
+    quit_confirmed: bool,
+    filer_panel: NativeFilerPanel,
+    filer_tx: Sender<FilerLoadResult>,
+    filer_rx: Receiver<FilerLoadResult>,
+    filer_target: Option<String>,
+    filer_connection: Option<Connection>,
+    filer_request: u64,
+    filer_paths: HashMap<Option<String>, String>,
+    filer_path: String,
+    filer_listing: Option<DirListing>,
+    filer_loading: bool,
+    filer_error: Option<String>,
+    filer_aux_tx: Sender<FilerAuxResult>,
+    filer_aux_rx: Receiver<FilerAuxResult>,
+    filer_open_with: Vec<PathBuf>,
+    filer_directory_sizes: HashMap<String, HashMap<String, native_filer::CachedDirectorySize>>,
+    filer_size_pending: HashSet<String>,
+    filer_size_result: Option<(String, bool, u64)>,
+    sender_panel: NativeSenderPanel,
+    sender_runs: HashMap<String, command::SenderRun>,
+    progress_tx: Sender<TransferProgressUpdate>,
+    progress_rx: Receiver<TransferProgressUpdate>,
+    active_transfer: Option<String>,
+    transfer_progress: Option<TransferProgress>,
+    upload_dialog: Option<String>,
+    confirm_remove: Option<(String, bool)>,
+    confirm_download: Option<FilerDownloadConfirmation>,
+    pending_app_import: Option<crate::model::AppData>,
+    pending_ssh_import: Option<(
+        crate::ssh_config::SshConfigPreview,
+        Vec<bool>,
+        Option<String>,
+    )>,
+    import_settings: bool,
+    remote_drag_tx: Sender<crate::native_drag::RemoteDragEvent>,
+    remote_drag_rx: Receiver<crate::native_drag::RemoteDragEvent>,
+    remote_drag_done_tx: Sender<RemoteDragResult>,
+    remote_drag_done_rx: Receiver<RemoteDragResult>,
+    remote_drag_sources: HashMap<String, RemoteDragSource>,
+    cwd_tx: Sender<CwdQueryResult>,
+    cwd_rx: Receiver<CwdQueryResult>,
+    saved_window_geometry: Option<WindowGeometry>,
+    pending_window_geometry: Option<WindowGeometry>,
+    window_geometry_changed_at: Option<Instant>,
+    window_geometry_pending_since: Option<Instant>,
+    update_tx: Sender<NativeUpdateResult>,
+    update_rx: Receiver<NativeUpdateResult>,
+    update_panel: NativeUpdatePanel,
+    show_updates: bool,
+    update_check: Option<UpdateCheck>,
+    update_operation: UpdateOperation,
+    update_error: Option<String>,
+    close_after_update: bool,
+    ready_drag: Option<(PathBuf, bool)>,
+    zmodem: HashMap<String, ZmodemBridge>,
+    zmodem_timeout: HashMap<String, Instant>,
+    zmodem_tx: Sender<ZmodemWriteResult>,
+    zmodem_rx: Receiver<ZmodemWriteResult>,
+    zmodem_offer: VecDeque<ZmodemOffer>,
+    zmodem_progress: HashMap<String, (String, u64, u64)>,
+    xmodem: HashMap<String, XmodemTransfer>,
+    xmodem_tx: Sender<XmodemWriteResult>,
+    xmodem_rx: Receiver<XmodemWriteResult>,
+}
+
+impl NativeApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let preferences = NativePreferences::load();
+        crate::native_fonts::apply(&cc.egui_ctx, &preferences);
+        apply_visuals(&cc.egui_ctx, preferences.theme, preferences.panel_font_size);
+        let (remote_edit_tx, remote_edit_rx) = tokio_mpsc::unbounded_channel();
+        let (open_tx, open_rx) = std::sync::mpsc::channel();
+        let (filer_tx, filer_rx) = std::sync::mpsc::channel();
+        let (filer_aux_tx, filer_aux_rx) = std::sync::mpsc::channel();
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let (zmodem_tx, zmodem_rx) = std::sync::mpsc::channel();
+        let (xmodem_tx, xmodem_rx) = std::sync::mpsc::channel();
+        let (remote_drag_tx, remote_drag_rx) = std::sync::mpsc::channel();
+        let (remote_drag_done_tx, remote_drag_done_rx) = std::sync::mpsc::channel();
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let (cwd_tx, cwd_rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("create Tokio runtime");
+        let state = Arc::new(AppState {
+            sessions: Default::default(),
+            store: Store::load(),
+            remote_edits: Default::default(),
+            auth_prompts: Default::default(),
+            transfers: Default::default(),
+        });
+        let profiles = state.store.list();
+        let serial_ports = crate::session::serial::list_ports().unwrap_or_default();
+        let layout = preferences.layout.clone();
+        let pane_ids = layout.pane_ids();
+        let active_pane = pane_ids.first().cloned().unwrap_or_else(|| "main".into());
+        let pane_tabs = pane_ids
+            .into_iter()
+            .map(|pane_id| (pane_id, Vec::new()))
+            .collect();
+        let pane_active = HashMap::new();
+        let saved_window_geometry = crate::store::startup_window();
+        let mut app = Self {
+            state,
+            runtime,
+            remote_edit_tx,
+            remote_edit_rx,
+            open_tx,
+            open_rx,
+            profiles,
+            serial_ports,
+            profile_panel: NativeSessionPanel::default(),
+            terminals: HashMap::new(),
+            app_icon: eframe::icon_data::from_png_bytes(include_bytes!("../icons/128x128@2x.png"))
+                .ok()
+                .map(|icon| {
+                    cc.egui_ctx.load_texture(
+                        "EdgeTerm icon",
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [icon.width as usize, icon.height as usize], &icon.rgba,
+                        ),
+                        egui::TextureOptions::LINEAR,
+                    )
+                }),
+            save_session_profile: None,
+            terminal_order: Vec::new(),
+            active: None,
+            layout,
+            active_pane,
+            pane_tabs,
+            pane_active,
+            notice: None,
+            host_key_change: None,
+            auth_prompts: VecDeque::new(),
+            preferences,
+            shortcut_dialog: None,
+            settings_draft: None,
+            menu_dialog: None,
+            close_prompt: None,
+            quit_confirmed: false,
+            filer_panel: NativeFilerPanel::default(),
+            filer_tx,
+            filer_rx,
+            filer_target: None,
+            filer_connection: None,
+            filer_request: 0,
+            filer_paths: HashMap::new(),
+            filer_path: crate::fs_local::home(),
+            filer_listing: None,
+            filer_loading: false,
+            filer_error: None,
+            filer_aux_tx,
+            filer_aux_rx,
+            filer_open_with: crate::native_preferences::load_filer_open_with(),
+            filer_directory_sizes: HashMap::new(),
+            filer_size_pending: HashSet::new(),
+            filer_size_result: None,
+            sender_panel: NativeSenderPanel::new(),
+            sender_runs: HashMap::new(),
+            dock_interaction: Default::default(),
+            progress_tx,
+            progress_rx,
+            active_transfer: None,
+            transfer_progress: None,
+            confirm_remove: None,
+            confirm_download: None,
+            upload_dialog: None,
+            pending_app_import: None,
+            import_settings: false,
+            remote_drag_tx,
+            remote_drag_rx,
+            remote_drag_done_tx,
+            remote_drag_done_rx,
+            cwd_tx,
+            cwd_rx,
+            saved_window_geometry,
+            pending_window_geometry: None,
+            window_geometry_changed_at: None,
+            window_geometry_pending_since: None,
+            remote_drag_sources: HashMap::new(),
+            update_tx,
+            update_rx,
+            update_panel: NativeUpdatePanel::default(),
+            show_updates: false,
+            update_check: None,
+            update_operation: UpdateOperation::Idle,
+            update_error: None,
+            close_after_update: false,
+            ready_drag: None,
+            pending_ssh_import: None,
+            zmodem: HashMap::new(),
+            zmodem_timeout: HashMap::new(),
+            zmodem_tx,
+            zmodem_rx,
+            zmodem_offer: VecDeque::new(),
+            zmodem_progress: HashMap::new(),
+            xmodem: HashMap::new(),
+            xmodem_tx,
+            xmodem_rx,
+        };
+        app.request_filer_listing(None, true);
+        app
+    }
+
+    fn terminal_config(&self) -> TerminalConfig {
+        let mut config = TerminalConfig::default();
+        config.font_size = f32::from(self.preferences.buffer_font_size);
+        config.scrollback_limit = self.preferences.terminal_scrollback;
+        config.cursor_shape = match self.preferences.cursor_style.as_str() {
+            "underline" => CursorShape::Underline,
+            "bar" => CursorShape::Bar,
+            _ => CursorShape::Block,
+        };
+        config.cursor_blink = self.preferences.cursor_blink;
+        config.copy_on_ctrl_c_when_selected = self.preferences.copy_on_select;
+        config.copy_behavior = if self.preferences.copy_on_select {
+            egui_xterm::CopyBehavior::CopyIfSelectionElseSendEtx
+        } else {
+            egui_xterm::CopyBehavior::AlwaysSendEtx
+        };
+        config.osc52_write_enabled = self.preferences.program_clipboard == "allow";
+        config.osc52_read_policy = Osc52ReadPolicy::Deny;
+        config.theme = terminal_theme(self.preferences.theme);
+        config
+    }
+
+    fn refresh_profiles(&mut self) {
+        self.profiles = self.state.store.list();
+    }
+
+    fn save_layout(&mut self) {
+        self.preferences.layout = self.layout.clone();
+        if let Err(error) = self.preferences.save() {
+            self.notice = Some(format!("Could not save pane layout: {error}"));
+        }
+    }
+
+    fn split_active_pane(&mut self, side: Side) {
+        let profile = if let Some(session) = self.active.as_ref().and_then(|id| self.terminals.get_mut(id)) {
+            if session.tmux.split(matches!(side, Side::Left | Side::Right)) {
+                return;
+            }
+            Some(session.profile.clone())
+        } else {
+            None
+        };
+        let pane_id = self.active_pane.clone();
+        let new_pane_id = uuid::Uuid::new_v4().to_string();
+        self.layout = self.layout.split_pane(&pane_id, side, new_pane_id.clone());
+        self.pane_tabs.insert(new_pane_id.clone(), Vec::new());
+        self.pane_active.remove(&new_pane_id);
+        self.active_pane = new_pane_id.clone();
+        self.active = None;
+        self.save_layout();
+        if let Some(profile) = profile {
+            self.open_profile_by_data(profile, new_pane_id);
+        }
+    }
+
+    fn activate_pane(&mut self, pane_id: &str) {
+        if !self.layout.pane_ids().iter().any(|id| id == pane_id) {
+            return;
+        }
+        self.active_pane = pane_id.to_owned();
+        self.active = self
+            .pane_active
+            .get(pane_id)
+            .filter(|id| self.terminals.contains_key(*id))
+            .cloned();
+    }
+
+    fn activate_session(&mut self, session_id: &str) {
+        if let Some((pane_id, _)) = self
+            .pane_tabs
+            .iter()
+            .find(|(_, tabs)| tabs.iter().any(|id| id == session_id))
+        {
+            self.active_pane = pane_id.clone();
+            self.pane_active
+                .insert(pane_id.clone(), session_id.to_owned());
+            self.active = Some(session_id.to_owned());
+        }
+    }
+
+    fn load_filer_path(&mut self, path: String) {
+        if !self.filer_is_offline() {
+            self.request_filer_listing(Some(path), false);
+        }
+    }
+
+    fn begin_filer_request(&mut self) -> u64 {
+        self.filer_request += 1;
+        self.filer_loading = true;
+        self.filer_error = None;
+        self.filer_request
+    }
+
+    fn request_filer_listing(&mut self, path: Option<String>, fallback_home: bool) {
+        let request = self.begin_filer_request();
+        let target = self.filer_target.clone();
+        let state = Arc::clone(&self.state);
+        let sender = self.filer_tx.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                if let Some(path) = path {
+                    let result = native_file_service::list(&state, target.as_deref(), &path).await;
+                    if result.is_ok() || !fallback_home {
+                        return result;
+                    }
+                }
+                let home = native_file_service::home(&state, target.as_deref()).await?;
+                native_file_service::list(&state, target.as_deref(), &home).await
+            }.await;
+            let _ = sender.send(FilerLoadResult { request, drag_out: None, transfer_id: None, result });
+        });
+    }
+
+    fn filer_is_offline(&self) -> bool {
+        self.filer_connection.is_some_and(|connection| connection != Connection::Connected)
+    }
+
+    fn filer_accepts_drop(&self) -> bool {
+        !self.filer_is_offline() && !self.filer_loading && self.active_transfer.is_none()
+            && self.filer_listing.is_some() && self.filer_path != "This PC"
+    }
+
+    fn sync_filer_target(&mut self) {
+        let source = self.active.as_ref().and_then(|id| self.terminals.get(id))
+            .filter(|terminal| terminal.info.kind == crate::model::SessionKind::Ssh && terminal.info.supports_remote_files);
+        let target = source.map(|terminal| terminal.info.id.as_str());
+        let connection = source.map(|terminal| terminal.connection);
+        if target == self.filer_target.as_deref() && connection == self.filer_connection {
+            return;
+        }
+        self.filer_target = target.map(str::to_owned);
+        self.filer_connection = connection;
+        self.filer_path.clear();
+        self.filer_listing = None;
+        self.filer_error = None;
+        self.filer_size_result = None;
+        self.confirm_remove = None;
+        self.confirm_download = None;
+        self.upload_dialog = None;
+        if let Some((path, _)) = self.ready_drag.take() {
+            if let Err(error) = fs_local::remove_drag_staging(&path) {
+                eprintln!("EdgeTerm: could not remove stale drag staging: {error}");
+            }
+        }
+        if self.filer_is_offline() {
+            self.filer_request += 1;
+            self.filer_loading = false;
+        } else {
+            let last = self.filer_paths.get(&self.filer_target).cloned();
+            self.request_filer_listing(last, true);
+        }
+    }
+
+    fn open_profile(&mut self, profile_id: String) {
+        let Some(profile) = self.profiles.iter().find(|p| p.id == profile_id).cloned() else {
+            self.notice = Some("Saved profile no longer exists".into());
+            return;
+        };
+        let profile_name = profile.name.clone();
+        self.open_profile_by_data(profile, self.active_pane.clone());
+        self.notice = Some(format!("Connecting to {}…", profile_name));
+    }
+
+    fn apply_action(&mut self, action: NativeSessionAction) {
+        if matches!(&action, NativeSessionAction::RefreshSerialPorts) {
+            match crate::session::serial::list_ports() {
+                Ok(ports) => {
+                    self.notice = Some(format!("Found {} serial ports", ports.len()));
+                    self.serial_ports = ports;
+                }
+                Err(error) => self.notice = Some(format!("Could not list serial ports: {error}")),
+            }
+            return;
+        }
+        let result = match action {
+            NativeSessionAction::Open { profile_id } => {
+                self.open_profile(profile_id);
+                return;
+            }
+            NativeSessionAction::CreateAndConnect(profile) => {
+                match self.state.store.save(profile) {
+                    Ok(saved) => {
+                        let name = saved.name.clone();
+                        self.refresh_profiles();
+                        self.open_profile_by_data(saved, self.active_pane.clone());
+                        self.notice = Some(format!("Connecting to {name}…"));
+                    }
+                    Err(error) => self.notice = Some(format!("Profile operation failed: {error}")),
+                }
+                return;
+            }
+            NativeSessionAction::Connect(profile) => {
+                self.open_profile_by_data(profile, self.active_pane.clone());
+                return;
+            }
+            NativeSessionAction::Create(profile) => self.state.store.save(profile).map(|_| ()),
+            NativeSessionAction::Update(profile) => {
+                native_services::preserve_profile_secrets(&self.state, profile)
+                    .and_then(|profile| self.state.store.save(profile))
+                    .map(|_| ())
+            }
+            NativeSessionAction::Delete { profile_id } => self.state.store.delete(&profile_id),
+            NativeSessionAction::Duplicate { profile_id } => {
+                self.state.store.duplicate(&profile_id).map(|_| ())
+            }
+            NativeSessionAction::SaveGroup(group) => self.state.store.save_group(group).map(|_| ()),
+            NativeSessionAction::DeleteGroup { group_id } => {
+                self.state.store.delete_group(&group_id)
+            }
+            NativeSessionAction::ImportOpenSshConfig => {
+                self.choose_ssh_config_import();
+                return;
+            }
+            NativeSessionAction::RefreshSerialPorts => unreachable!(),
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_profiles();
+                self.notice = Some("Session data saved".into());
+            }
+            Err(error) => self.notice = Some(format!("Profile operation failed: {error}")),
+        }
+    }
+
+    fn apply_sender_action(&mut self, action: NativeSenderAction) {
+        let result = match action {
+            NativeSenderAction::Send { session_ids, text, ending, repeat } => {
+                self.start_sender_run(session_ids, text, ending, repeat);
+                return;
+            }
+            NativeSenderAction::Stop => {
+                self.sender_runs.clear();
+                return;
+            }
+            NativeSenderAction::Save(command) | NativeSenderAction::Update(command) => {
+                self.state.store.save_sender_command(command).map(|_| ())
+            }
+            NativeSenderAction::Delete { id } => self.state.store.delete_sender_command(&id),
+        };
+        match result {
+            Ok(()) => self.notice = Some("Sender action completed".into()),
+            Err(error) => self.notice = Some(format!("Sender action failed: {error}")),
+        }
+    }
+
+    fn send_terminal_input(&mut self, id: &str, text: &str) -> crate::error::Result<()> {
+        if self.xmodem.contains_key(id) || self.zmodem.get(id).is_some_and(ZmodemBridge::is_active) {
+            return Err(crate::error::AppError::new("A terminal file transfer is in progress"));
+        }
+        if self.terminals.get_mut(id).is_some_and(|session| session.tmux.send_input(text.as_bytes())) {
+            return Ok(());
+        }
+        self.state.sessions.write_text(id, text)
+    }
+
+    fn start_new_session(&mut self) {
+        self.preferences.panels.sessions = true;
+        self.profile_panel.start_new_ssh_profile();
+        if let Err(error) = self.preferences.save() {
+            self.notice = Some(format!("Could not save panel layout: {error}"));
+        }
+    }
+
+    fn search_active_terminal(&mut self, next: bool) {
+        if let Some(session) = self.active.as_ref().and_then(|id| self.terminals.get_mut(id)) {
+            if !session.tmux.find(next) && session.files.is_none() {
+                session.interaction.search.request(session.runtime.terminal(), next);
+            }
+        }
+    }
+
+    fn clear_active_terminal(&mut self) {
+        if let Some(session) = self.active.as_ref().and_then(|id| self.terminals.get_mut(id)) {
+            if !session.tmux.clear() {
+                let _ = session.channels.send_output(b"\x1b[3J\x1b[H\x1b[2J".to_vec());
+            }
+        }
+    }
+
+    fn cycle_session(&mut self, direction: i32) {
+        if self.active.as_ref().and_then(|id| self.terminals.get_mut(id))
+            .is_some_and(|session| session.tmux.switch_window(direction))
+        {
+            return;
+        }
+        let tabs = self.pane_tabs.get(&self.active_pane).map_or(&[][..], Vec::as_slice);
+        if tabs.is_empty() { return; }
+        let current = self.active.as_ref().and_then(|id| tabs.iter().position(|tab| tab == id)).unwrap_or(0);
+        let next = (current as i32 + direction).rem_euclid(tabs.len() as i32) as usize;
+        let id = tabs[next].clone();
+        self.activate_session(&id);
+    }
+
+    fn reveal_active_cwd(&mut self) {
+        let Some(id) = self.active.clone() else { return; };
+        if self.terminals.get_mut(&id).is_some_and(|session| session.tmux.request_cwd()) {
+            return;
+        }
+        let cwd = self.terminals.get(&id).and_then(|session| {
+            session.runtime.terminal().cwd().map(|path| (path.to_owned(), session.info.supports_remote_files))
+        });
+        if let Some((path, supports_remote_files)) = cwd {
+            self.reveal_cwd(&id, path, supports_remote_files);
+            if let Err(error) = self.preferences.save() {
+                self.notice = Some(format!("Could not save panel layout: {error}"));
+            }
+        } else {
+            let state = self.state.clone();
+            let sender = self.cwd_tx.clone();
+            self.runtime.spawn(async move {
+                let result = state.sessions.query_cwd(&id).await;
+                let _ = sender.send(CwdQueryResult { id, result });
+            });
+        }
+    }
+    fn export_app_data(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("EdgeTerm data", &["edgeterm"])
+            .set_file_name("EdgeTerm.edgeterm")
+            .save_file()
+        else {
+            return;
+        };
+        let settings = match serde_json::to_value(&self.preferences) {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.notice = Some(format!("Could not serialize preferences: {error}"));
+                return;
+            }
+        };
+        let exported_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_secs().to_string())
+            .unwrap_or_else(|_| "0".to_owned());
+        match native_services::export_app_data(
+            &self.state,
+            &path.to_string_lossy(),
+            settings,
+            exported_at,
+        ) {
+            Ok(summary) => {
+                self.notice = Some(format!(
+                    "Exported {} profiles, {} groups and {} Sender commands",
+                    summary.profiles, summary.groups, summary.sender_commands
+                ));
+            }
+            Err(error) => self.notice = Some(format!("Could not export data: {error}")),
+        }
+    }
+
+    fn choose_app_data_import(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("EdgeTerm data", &["edgeterm"])
+            .pick_file()
+        else {
+            return;
+        };
+        match native_services::read_app_data(&path.to_string_lossy()) {
+            Ok(data) => {
+                self.pending_app_import = Some(data);
+                self.import_settings = false;
+            }
+            Err(error) => self.notice = Some(format!("Could not read data file: {error}")),
+        }
+    }
+    fn choose_ssh_config_import(&mut self) {
+        let context = crate::ssh_config::Context::from_environment();
+        let default_path = context.default_config_path();
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("OpenSSH config", &["config"])
+            .set_directory(
+                default_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        match crate::ssh_config::preview(&self.state.store, &path, &context) {
+            Ok(preview) => {
+                let selected = vec![true; preview.entries.len()];
+                self.pending_ssh_import = Some((preview, selected, None));
+            }
+            Err(error) => self.notice = Some(format!("Could not read SSH config: {error}")),
+        }
+    }
+
+    fn apply_ssh_config_import(&mut self) {
+        let Some((preview, selected, group_id)) = self.pending_ssh_import.take() else {
+            return;
+        };
+        let aliases = preview
+            .entries
+            .iter()
+            .zip(selected)
+            .filter_map(|(entry, selected)| selected.then(|| entry.alias.clone()))
+            .collect::<Vec<_>>();
+        let context = crate::ssh_config::Context::from_environment();
+        let result = crate::ssh_config::parse_file(std::path::Path::new(&preview.path), &context)
+            .and_then(|entries| {
+                crate::ssh_config::import(&self.state.store, &entries, &aliases, group_id, &context)
+            });
+        match result {
+            Ok(summary) => {
+                self.refresh_profiles();
+                let warning = summary.warnings.first().map(String::as_str).unwrap_or("");
+                self.notice = Some(format!(
+                    "Imported {} SSH profiles, updated {}, added {} jump hosts{}{}",
+                    summary.added,
+                    summary.updated,
+                    summary.jump_hosts,
+                    if warning.is_empty() { "" } else { ": " },
+                    warning
+                ));
+            }
+            Err(error) => self.notice = Some(format!("Could not import SSH config: {error}")),
+        }
+    }
+
+    fn apply_app_data_import(&mut self, ctx: &egui::Context, import_settings: bool) {
+        let Some(data) = self.pending_app_import.take() else {
+            return;
+        };
+        let imported_preferences = import_settings
+            .then(|| data.settings.as_ref())
+            .flatten()
+            .map(|settings| serde_json::from_value::<NativePreferences>(settings.clone()));
+        let has_settings = data.settings.is_some();
+        self.import_settings = false;
+        match native_services::import_app_data(&self.state, data) {
+            Ok(summary) => {
+                self.refresh_profiles();
+                let settings_note = match imported_preferences {
+                    Some(Ok(preferences)) => {
+                        self.apply_settings_action(SettingsAction::Save(preferences), ctx);
+                        "; settings imported (including clipboard security preferences)"
+                    }
+                    Some(Err(_)) => "; settings format was not recognized",
+                    None if has_settings => "; settings skipped",
+                    None => "; no settings included",
+                };
+                self.notice = Some(format!(
+                    "Imported {} profiles, {} groups and {} Sender commands{settings_note}",
+                    summary.profiles, summary.groups, summary.sender_commands
+                ));
+            }
+            Err(error) => self.notice = Some(format!("Could not import data: {error}")),
+        }
+    }
+
+    fn apply_settings_action(&mut self, action: SettingsAction, ctx: &egui::Context) {
+        let font_families = (&self.preferences.panel_font_family, &self.preferences.buffer_font_family,
+            &self.preferences.buffer_cjk_font_family);
+        let fonts_changed = match &action {
+            SettingsAction::Save(next) => font_families != (&next.panel_font_family, &next.buffer_font_family, &next.buffer_cjk_font_family),
+            SettingsAction::ResetToDefaults => [&self.preferences.panel_font_family,
+                &self.preferences.buffer_font_family, &self.preferences.buffer_cjk_font_family]
+                .into_iter().any(|family| !family.is_empty()),
+            SettingsAction::Cancel => return,
+        };
+        match action {
+            SettingsAction::Save(preferences) => {
+                self.preferences = preferences;
+                self.preferences.layout = self.layout.clone();
+                match self.preferences.save() {
+                    Ok(()) => self.notice = Some("Settings saved".into()),
+                    Err(error) => self.notice = Some(format!("Could not save settings: {error}")),
+                }
+            }
+            SettingsAction::ResetToDefaults => {
+                let layout = self.layout.clone();
+                self.preferences = NativePreferences::default();
+                self.preferences.layout = layout;
+                match self.preferences.save() {
+                    Ok(()) => self.notice = Some("Settings reset".into()),
+                    Err(error) => self.notice = Some(format!("Could not save settings: {error}")),
+                }
+            }
+            SettingsAction::Cancel => return,
+        }
+        if fonts_changed {
+            crate::native_fonts::apply(ctx, &self.preferences);
+        }
+        apply_visuals(
+            ctx,
+            self.preferences.theme,
+            self.preferences.panel_font_size,
+        );
+        let config = self.terminal_config();
+        for terminal in self.terminals.values_mut() {
+            terminal.config = config.clone();
+        }
+    }
+
+    fn run_filer_operation(&mut self, operation: FilerOperation) {
+        let target = self.filer_target.clone();
+        let path = self.filer_path.clone();
+        let request = self.begin_filer_request();
+        let state = self.state.clone();
+        let sender = self.filer_tx.clone();
+        self.runtime.spawn(async move {
+            let result = match operation {
+                FilerOperation::CreateFile(path) => {
+                    native_file_service::create_file(&state, target.as_deref(), &path).await
+                }
+                FilerOperation::CreateFolder(path) => {
+                    native_file_service::create_folder(&state, target.as_deref(), &path).await
+                }
+                FilerOperation::Rename(from, to) => {
+                    native_file_service::rename(&state, target.as_deref(), &from, &to).await
+                }
+                FilerOperation::Remove(path, is_dir) => {
+                    native_file_service::remove(&state, target.as_deref(), &path, is_dir).await
+                }
+            };
+            let result = match result {
+                Ok(()) => native_file_service::list(&state, target.as_deref(), &path).await,
+                Err(error) => Err(error),
+            };
+            let _ = sender.send(FilerLoadResult {
+                drag_out: None,
+                request,
+                transfer_id: None,
+                result,
+            });
+        });
+    }
+
+    fn apply_filer_action(
+        &mut self,
+        action: NativeFilerAction,
+        frame: &eframe::Frame,
+        ctx: &egui::Context,
+    ) {
+        if self.filer_is_offline() { return; }
+        match action {
+            NativeFilerAction::Navigate(path) => self.load_filer_path(path),
+            NativeFilerAction::Parent => {
+                if let Some(path) = Path::new(&self.filer_path).parent() {
+                    self.load_filer_path(path.to_string_lossy().into_owned());
+                }
+            }
+            NativeFilerAction::Refresh => self.load_filer_path(self.filer_path.clone()),
+            NativeFilerAction::RevealTerminalFolder => self.reveal_active_cwd(),
+            NativeFilerAction::CreateFile { path } => {
+                self.run_filer_operation(FilerOperation::CreateFile(path))
+            }
+            NativeFilerAction::CreateFolder { path } => {
+                self.run_filer_operation(FilerOperation::CreateFolder(path))
+            }
+            NativeFilerAction::Rename { path, new_name } => {
+                let destination = if self.filer_target.is_some() {
+                    let parent = path
+                        .rsplit_once('/')
+                        .map(|(parent, _)| parent)
+                        .unwrap_or("");
+                    if parent.is_empty() {
+                        format!("/{new_name}")
+                    } else {
+                        join_path(parent, &new_name)
+                    }
+                } else {
+                    Path::new(&path)
+                        .parent()
+                        .unwrap_or(Path::new(""))
+                        .join(new_name)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                self.run_filer_operation(FilerOperation::Rename(path, destination));
+            }
+            NativeFilerAction::Remove { path } => {
+                let is_dir = self
+                    .filer_listing
+                    .as_ref()
+                    .and_then(|listing| listing.entries.iter().find(|entry| entry.path == path))
+                    .is_some_and(|entry| entry.is_dir);
+                self.confirm_remove = Some((path, is_dir));
+            }
+            NativeFilerAction::Open { path } => {
+                if let Some(target) = self.filer_target.clone() {
+                    self.open_remote_file(target, path, FileOpener::Default);
+                } else if let Err(error) = open::that(&path) {
+                    self.filer_error = Some(error.to_string());
+                }
+            }
+            NativeFilerAction::OpenWith { path, application } => {
+                let opener = if let Some(application) = application {
+                    FileOpener::Application(application)
+                } else {
+                    #[cfg(windows)]
+                    { FileOpener::SystemChooser }
+                    #[cfg(not(windows))]
+                    {
+                        let dialog = rfd::FileDialog::new();
+                        #[cfg(target_os = "macos")]
+                        let application = dialog.set_directory("/Applications").add_filter("Applications", &["app"]).pick_file();
+                        #[cfg(not(target_os = "macos"))]
+                        let application = dialog.set_directory("/usr/bin").pick_file();
+                        let Some(application) = application else { return; };
+                        FileOpener::Application(application)
+                    }
+                };
+                if let Some(target) = self.filer_target.clone() {
+                    self.open_remote_file(target, path, opener);
+                } else {
+                    match opener.open(Path::new(&path)) {
+                        Ok(()) => if let FileOpener::Application(application) = opener {
+                            self.remember_filer_application(application);
+                        },
+                        Err(error) => self.filer_error = Some(error.to_string()),
+                    }
+                }
+            }
+            NativeFilerAction::CalculateSize(entry) => self.calculate_filer_size(entry),
+            NativeFilerAction::CopyText(text) => ctx.copy_text(text),
+            NativeFilerAction::Upload { directory } => self.upload_dialog = Some(directory),
+            NativeFilerAction::UploadFolder { directory } => {
+                if let Some(source) = rfd::FileDialog::new().pick_folder() {
+                    self.upload_filer_sources(vec![source], directory);
+                }
+            }
+            NativeFilerAction::Download(entries) => {
+                let use_zh = crate::native_panel_style::is_chinese(ctx);
+                if let Err(error) = self.request_filer_download(entries, use_zh) {
+                    self.filer_error = Some(error.to_string());
+                }
+            }
+            NativeFilerAction::DragOut { path, is_dir } => {
+                if let Some(session_id) = self.filer_target.clone() {
+                    let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                    if cfg!(target_os = "macos") {
+                        let drag_id = uuid::Uuid::new_v4().to_string();
+                        self.remote_drag_sources.insert(
+                            drag_id.clone(),
+                            RemoteDragSource {
+                                session_id,
+                                remote_path: path,
+                                is_dir,
+                                ended: false,
+                                pending_writes: 0,
+                                expires_at: None,
+                            },
+                        );
+                        if let Err(error) = crate::native_drag::start_remote_file_drag(
+                            frame,
+                            drag_id.clone(),
+                            name,
+                            is_dir,
+                            self.remote_drag_tx.clone(),
+                        ) {
+                            self.remote_drag_sources.remove(&drag_id);
+                            crate::native_drag::cancel_remote_file_drag(&drag_id);
+                            self.notice = Some(format!("Could not start remote drag: {error}"));
+                        }
+                    } else if let Err(error) = crate::native_drag::check_file_drag_support(frame) {
+                        self.notice = Some(format!("Could not start remote drag: {error}"));
+                    } else {
+                        match fs_local::drag_staging_path(&name) {
+                            Ok(local_path) => self
+                                .start_remote_drag_download(session_id, path, local_path, is_dir),
+                            Err(error) => {
+                                self.notice = Some(format!("Could not prepare drag: {error}"))
+                            }
+                        }
+                    }
+                } else {
+                    self.start_file_drag(frame, PathBuf::from(path), is_dir);
+                }
+            }
+            NativeFilerAction::Cancel => {
+                if let Some(id) = &self.active_transfer {
+                    self.state.transfers.cancel(id);
+                }
+            }
+        }
+    }
+
+    fn remember_filer_application(&mut self, application: PathBuf) {
+        self.filer_open_with.retain(|known| known != &application);
+        self.filer_open_with.insert(0, application);
+        self.filer_open_with.truncate(6);
+        if let Err(error) = crate::native_preferences::save_filer_open_with(&self.filer_open_with) {
+            eprintln!("EdgeTerm: could not save recent applications: {error}");
+        }
+    }
+
+    fn calculate_filer_size(&mut self, entry: FileEntry) {
+        let Some(session_id) = self.filer_target.clone() else { return; };
+        if !entry.is_dir {
+            self.filer_size_result = Some((entry.name, false, entry.size));
+            return;
+        }
+        if !self.filer_size_pending.insert(session_id.clone()) { return; }
+        let state = Arc::clone(&self.state);
+        let sender = self.filer_aux_tx.clone();
+        let request = self.filer_request;
+        self.filer_error = None;
+        self.runtime.spawn(async move {
+            let result = native_file_service::directory_sizes(&state, &session_id, entry.path.clone()).await;
+            let _ = sender.send(FilerAuxResult::DirectorySizes {
+                session_id, directory: entry.path, request, name: entry.name, result,
+            });
+        });
+    }
+
+    fn request_filer_download(&mut self, entries: Vec<FileEntry>, use_zh: bool) -> crate::error::Result<()> {
+        let Some(entry) = entries.first() else { return Ok(()); };
+        let dialog = rfd::FileDialog::new();
+        let Some(session_id) = self.filer_target.clone() else {
+            if let Some(destination) = dialog.pick_folder() {
+                self.start_local_copy(entries.into_iter().map(|entry| PathBuf::from(entry.path)).collect(),
+                    destination.to_string_lossy().into_owned());
+            }
+            return Ok(());
+        };
+        if entries.len() == 1 && !entry.is_dir {
+            crate::session::transfer::safe_local_child(Path::new(""), &entry.name)?;
+            if let Some(destination) = dialog.set_file_name(&entry.name).save_file() {
+                self.start_remote_transfer(session_id, TransferDirection::Download, vec![
+                    (destination.to_string_lossy().into_owned(), entry.path.clone(), false),
+                ]);
+            }
+            return Ok(());
+        }
+        let Some(destination) = dialog.pick_folder() else { return Ok(()); };
+        let present = fs_local::list(&destination.to_string_lossy())?;
+        let files = entries.iter().map(|entry| {
+            let path = crate::session::transfer::safe_local_child(&destination, &entry.name)?;
+            Ok((path.to_string_lossy().into_owned(), entry.path.clone(), entry.is_dir))
+        }).collect::<crate::error::Result<_>>()?;
+        let existing = native_file_service::transfer_collisions(entries.iter(), &present.entries, true,
+            cfg!(any(windows, target_os = "macos")), use_zh)?;
+        if let Some((message, merge)) = native_file_service::replace_prompt(&existing, true, use_zh) {
+            self.confirm_download = Some(FilerDownloadConfirmation { session_id, files, message, merge });
+        } else {
+            self.start_remote_transfer(session_id, TransferDirection::Download, files);
+        }
+        Ok(())
+    }
+
+    fn open_remote_file(&mut self, session_id: String, remote_path: String, opener: FileOpener) {
+        let name = Path::new(&remote_path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let local_path = match self
+            .state
+            .remote_edits
+            .local_path(&session_id, &remote_path, &name)
+        {
+            Ok(path) => path,
+            Err(error) => {
+                self.filer_error = Some(error.to_string());
+                return;
+            }
+        };
+        let (transfer_id, progress) = self.begin_transfer();
+        let state = self.state.clone();
+        let events = self.remote_edit_tx.clone();
+        let runtime = self.runtime.handle().clone();
+        let sender = self.filer_tx.clone();
+        let aux = self.filer_aux_tx.clone();
+        let listing_path = self.filer_path.clone();
+        let event_path = remote_path.clone();
+        let request = self.begin_filer_request();
+        self.runtime.spawn(async move {
+            let transfer = native_file_service::transfer(
+                &state,
+                &session_id,
+                TransferDirection::Download,
+                local_path.to_string_lossy().into_owned(),
+                remote_path.clone(),
+                false,
+                progress,
+                transfer_id.clone(),
+            )
+            .await;
+            let mut open_error = transfer.as_ref().err().map(ToString::to_string);
+            if transfer.is_ok() {
+                if let Err(error) = state.remote_edits.watch(
+                    runtime,
+                    state.clone(),
+                    events.clone(),
+                    session_id.clone(),
+                    local_path.clone(),
+                    remote_path.clone(),
+                ) {
+                    open_error = Some(error.to_string());
+                } else {
+                    match opener.open(&local_path) {
+                        Ok(()) => if let FileOpener::Application(application) = opener {
+                            let _ = aux.send(FilerAuxResult::OpenedWith(application));
+                        },
+                        Err(error) => open_error = Some(format!("{}: {error}", local_path.display())),
+                    }
+                }
+            }
+            if let Some(message) = open_error.clone() {
+                let _ = events.send(RemoteEditEvent {
+                    session_id: session_id.clone(),
+                    remote_path: event_path.clone(),
+                    name: name.clone(),
+                    status: "error",
+                    message: Some(message),
+                });
+            }
+            let result = if let Err(error) = transfer {
+                Err(error)
+            } else {
+                native_file_service::list(&state, Some(&session_id), &listing_path).await
+            };
+            let _ = sender.send(FilerLoadResult {
+                drag_out: None,
+                request,
+                transfer_id: Some(transfer_id),
+                result,
+            });
+        });
+    }
+    fn begin_transfer(&mut self) -> (String, TransferProgressSender) {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.active_transfer = Some(id.clone());
+        self.transfer_progress = Some(TransferProgress {
+            transferred: 0,
+            total: 0,
+        });
+        let (sender, mut receiver) = tokio_mpsc::unbounded_channel();
+        let ui_sender = self.progress_tx.clone();
+        let progress_id = id.clone();
+        self.runtime.spawn(async move {
+            while let Some(progress) = receiver.recv().await {
+                let _ = ui_sender.send(TransferProgressUpdate {
+                    id: progress_id.clone(),
+                    progress,
+                });
+            }
+        });
+        (id, sender)
+    }
+
+    fn start_remote_transfer(
+        &mut self,
+        session_id: String,
+        direction: TransferDirection,
+        files: Vec<(String, String, bool)>,
+    ) {
+        let (id, progress) = self.begin_transfer();
+        let state = self.state.clone();
+        let sender = self.filer_tx.clone();
+        let listing_path = self.filer_path.clone();
+        let request = self.begin_filer_request();
+        self.runtime.spawn(async move {
+            let outcome = native_file_service::transfer_batch(&state, &session_id, direction, files, progress, id.clone()).await;
+            let result = match outcome {
+                Ok(()) => native_file_service::list(&state, Some(&session_id), &listing_path).await,
+                Err(error) => Err(error),
+            };
+            let _ = sender.send(FilerLoadResult {
+                drag_out: None,
+                request,
+                transfer_id: Some(id),
+                result,
+            });
+        });
+    }
+
+    fn upload_filer_sources(&mut self, mut sources: Vec<PathBuf>, directory: String) {
+        sources.retain(|path| path.file_name().is_some());
+        if sources.is_empty() { return; }
+        if let Some(target) = self.filer_target.clone() {
+            let files = sources.iter().filter_map(|path| {
+                let name = path.file_name()?.to_string_lossy();
+                Some((path.to_string_lossy().into_owned(), join_path(&directory, &name), path.is_dir()))
+            }).collect();
+            self.start_remote_transfer(target, TransferDirection::Upload, files);
+        } else {
+            self.start_local_copy(sources, directory);
+        }
+    }
+
+    fn start_local_copy(&mut self, sources: Vec<PathBuf>, destination: String) {
+        let (id, progress) = self.begin_transfer();
+        let sender = self.filer_tx.clone();
+        let listing_path = self.filer_path.clone();
+        let state = self.state.clone();
+        let request = self.begin_filer_request();
+        self.runtime.spawn(async move {
+            let active = state.transfers.begin(Some(id.clone()));
+            let cancel = active.flag();
+            let result = tokio::task::spawn_blocking(move || {
+                for source in sources {
+                    fs_local::copy_into_cancellable(
+                        &source.to_string_lossy(),
+                        &destination,
+                        &progress,
+                        &cancel,
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| crate::error::AppError::new(error.to_string()))
+            .and_then(|result| result);
+            let result = result.and_then(|()| fs_local::list(&listing_path));
+            let _ = sender.send(FilerLoadResult {
+                drag_out: None,
+                request,
+                transfer_id: Some(id),
+                result,
+            });
+        });
+    }
+
+    fn start_remote_drag_download(
+        &mut self,
+        session_id: String,
+        remote_path: String,
+        local_path: PathBuf,
+        is_dir: bool,
+    ) {
+        let (id, progress) = self.begin_transfer();
+        let state = self.state.clone();
+        let sender = self.filer_tx.clone();
+        let listing_path = self.filer_path.clone();
+        let request = self.begin_filer_request();
+        self.runtime.spawn(async move {
+            let transfer = native_file_service::transfer(
+                &state,
+                &session_id,
+                TransferDirection::Download,
+                local_path.to_string_lossy().into_owned(),
+                remote_path,
+                is_dir,
+                progress,
+                id.clone(),
+            )
+            .await;
+            if transfer.is_err() {
+                if let Err(error) = fs_local::remove_drag_staging(&local_path) {
+                    eprintln!("EdgeTerm: could not remove failed drag staging: {error}");
+                }
+            }
+            let drag_out = transfer.is_ok().then_some((local_path, is_dir));
+            let result = match transfer {
+                Ok(()) => native_file_service::list(&state, Some(&session_id), &listing_path).await,
+                Err(error) => Err(error),
+            };
+            let _ = sender.send(FilerLoadResult {
+                request,
+                transfer_id: Some(id),
+                drag_out,
+                result,
+            });
+        });
+    }
+
+    fn start_file_drag(&mut self, frame: &eframe::Frame, path: PathBuf, is_dir: bool) -> bool {
+        match crate::native_drag::start_file_drag(frame, path, is_dir) {
+            Ok(()) => true,
+            Err(error) => {
+                self.notice = Some(format!("Could not start file drag: {error}"));
+                false
+            }
+        }
+    }
+
+    fn start_remote_promise_write(&mut self, drag_id: String, token: String, destination: PathBuf) {
+        let Some((session_id, remote_path, is_dir)) =
+            self.remote_drag_sources.get(&drag_id).map(|source| {
+                (
+                    source.session_id.clone(),
+                    source.remote_path.clone(),
+                    source.is_dir,
+                )
+            })
+        else {
+            crate::native_drag::finish_remote_file_drag(
+                &token,
+                Some("Remote drag source is no longer available".into()),
+            );
+            return;
+        };
+        let (transfer_id, progress) = self.begin_transfer();
+        let state = self.state.clone();
+        let sender = self.remote_drag_done_tx.clone();
+        let local_path = destination.to_string_lossy().into_owned();
+        self.runtime.spawn(async move {
+            let result = native_file_service::transfer(
+                &state,
+                &session_id,
+                TransferDirection::Download,
+                local_path,
+                remote_path,
+                is_dir,
+                progress,
+                transfer_id.clone(),
+            )
+            .await
+            .map_err(|error| error.to_string());
+            let _ = sender.send(RemoteDragResult {
+                drag_id,
+                token,
+                transfer_id,
+                result,
+            });
+        });
+    }
+
+    fn handle_update_action(&mut self, action: UpdateAction) {
+        match action {
+            UpdateAction::Check => {
+                if self.update_operation != UpdateOperation::Idle {
+                    return;
+                }
+                self.show_updates = true;
+                self.update_operation = UpdateOperation::Checking;
+                self.update_error = None;
+                let sender = self.update_tx.clone();
+                self.runtime.spawn(async move {
+                    let result = native_update::check_latest_release()
+                        .await
+                        .map_err(|error| error.to_string());
+                    let _ = sender.send(NativeUpdateResult::Checked(result));
+                });
+            }
+            UpdateAction::Apply(check) => {
+                if self.update_operation != UpdateOperation::Idle {
+                    return;
+                }
+                self.show_updates = true;
+                self.update_check = Some(check.clone());
+                self.update_operation = UpdateOperation::Installing;
+                self.update_error = None;
+                let sender = self.update_tx.clone();
+                self.runtime.spawn(async move {
+                    let result = native_update::apply_update(&check)
+                        .await
+                        .map_err(|error| error.to_string());
+                    let _ = sender.send(NativeUpdateResult::Applied(result));
+                });
+            }
+            UpdateAction::OpenReleases => {
+                if let Err(error) = native_update::open_releases_page() {
+                    self.update_error = Some(error.to_string());
+                    self.show_updates = true;
+                }
+            }
+        }
+    }
+
+    fn start_zmodem_send(&mut self, paths: Vec<PathBuf>) {
+        let Some(id) = self.active.clone() else {
+            self.notice = Some("Open a session before sending files with ZMODEM".into());
+            return;
+        };
+        if self.xmodem.contains_key(&id) || self.terminals.get(&id).is_some_and(|terminal| terminal.tmux.is_active()) {
+            self.notice = Some("ZMODEM is unavailable during XMODEM or tmux control mode".into());
+            return;
+        }
+        let actions = self.zmodem.entry(id.clone()).or_default().start_send(paths);
+        self.apply_zmodem_actions(&id, actions);
+        if self.zmodem.get(&id).is_some_and(ZmodemBridge::is_active) {
+            self.zmodem_timeout
+                .insert(id, Instant::now() + Duration::from_secs(10));
+        }
+    }
+
+    fn apply_zmodem_actions(&mut self, id: &str, actions: Vec<NativeZmodemAction>) {
+        for action in actions {
+            match action {
+                NativeZmodemAction::Terminal(bytes) => self.handle_terminal_output(id, bytes),
+                NativeZmodemAction::WriteWire(bytes) => {
+                    let state = self.state.clone();
+                    let sender = self.zmodem_tx.clone();
+                    let id = id.to_owned();
+                    let written = bytes.len();
+                    self.runtime.spawn(async move {
+                        let result = state
+                            .sessions
+                            .write_confirmed(&id, bytes)
+                            .await
+                            .map_err(|error| error.to_string());
+                        let _ = sender.send(ZmodemWriteResult {
+                            id,
+                            written,
+                            result,
+                        });
+                    });
+                }
+                NativeZmodemAction::Offer { name, size } => {
+                    self.zmodem_offer.push_back(ZmodemOffer {
+                        id: id.to_owned(),
+                        name,
+                        size,
+                    });
+                }
+                NativeZmodemAction::Progress {
+                    name,
+                    transferred,
+                    total,
+                } => {
+                    self.zmodem_progress
+                        .insert(id.to_owned(), (name, transferred, total));
+                }
+                NativeZmodemAction::Finished { files } => {
+                    self.zmodem_progress.remove(id);
+                    self.zmodem_timeout.remove(id);
+                    self.notice = Some(format!("ZMODEM transfer finished: {files} file(s)"));
+                }
+                NativeZmodemAction::Aborted { files } => {
+                    self.zmodem_progress.remove(id);
+                    self.zmodem_timeout.remove(id);
+                    self.notice = Some(format!("ZMODEM transfer aborted after {files} file(s)"));
+                }
+                NativeZmodemAction::Error(error) => {
+                    self.notice = Some(format!("ZMODEM error: {error}"));
+                }
+            }
+        }
+        if self.zmodem.get(id).is_some_and(ZmodemBridge::is_active) {
+            self.zmodem_timeout
+                .entry(id.to_owned())
+                .or_insert_with(|| Instant::now() + Duration::from_secs(10));
+        } else {
+            self.zmodem_timeout.remove(id);
+        }
+    }
+
+    fn resolve_zmodem_offer(&mut self, accept: bool) {
+        let Some(offer) = self.zmodem_offer.pop_front() else {
+            return;
+        };
+        let actions = if accept {
+            let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&offer.name)
+                .save_file()
+            else {
+                self.zmodem_offer.push_front(offer);
+                return;
+            };
+            self.zmodem
+                .get_mut(&offer.id)
+                .map(|bridge| bridge.accept_offer(path))
+        } else {
+            self.zmodem
+                .get_mut(&offer.id)
+                .map(|bridge| bridge.skip_offer())
+        };
+        if let Some(actions) = actions {
+            self.apply_zmodem_actions(&offer.id, actions);
+        }
+        if self
+            .zmodem
+            .get(&offer.id)
+            .is_some_and(ZmodemBridge::is_active)
+        {
+            self.zmodem_timeout
+                .insert(offer.id, Instant::now() + Duration::from_secs(10));
+        }
+    }
+
+    fn cancel_zmodem(&mut self, id: &str) {
+        if let Some(actions) = self.zmodem.get_mut(id).map(ZmodemBridge::cancel) {
+            self.apply_zmodem_actions(id, actions);
+            self.zmodem_progress.remove(id);
+            self.zmodem_offer.retain(|offer| offer.id != id);
+            if self.zmodem.get(id).is_some_and(ZmodemBridge::is_active) {
+                self.zmodem_timeout
+                    .insert(id.to_owned(), Instant::now() + Duration::from_secs(10));
+            } else {
+                self.zmodem_timeout.remove(id);
+            }
+        }
+    }
+
+    fn toggle_connection(&mut self, id: &str) {
+        match self.terminals.get(id).map(|terminal| terminal.connection) {
+            Some(Connection::Connected) => {
+                let result = native_services::close_session_native(&self.state, id);
+                let status = result.map_or_else(|error| error.to_string(), |_| "Disconnected".into());
+                self.end_connection(id, status);
+            }
+            Some(Connection::Closed) => self.connect_session(id),
+            _ => {}
+        }
+    }
+
+    fn end_connection(&mut self, id: &str, status: String) {
+        self.state.remote_edits.stop_session(&self.remote_edit_tx, id);
+        self.xmodem.remove(id);
+        self.sender_runs.remove(id);
+        self.zmodem.remove(id);
+        self.zmodem_timeout.remove(id);
+        self.zmodem_progress.remove(id);
+        self.zmodem_offer.retain(|offer| offer.id != id);
+        if let Some(terminal) = self.terminals.get_mut(id) {
+            let tail = terminal.tmux.transport_closed();
+            terminal.advance_output(&tail, true);
+            terminal.interaction.prompt = None;
+            terminal.connection = Connection::Closed;
+            terminal.events = None;
+            terminal.status = status.clone();
+            let message = format!("\r\n[{status}]\r\n");
+            terminal.runtime.terminal_mut().advance(message.as_bytes());
+        }
+        self.sync_filer_target();
+        self.notice = Some(status);
+    }
+
+    fn request_close_sessions(&mut self, ids: Vec<String>) {
+        let mut live = Vec::new();
+        for id in ids {
+            match self.terminals.get(&id).map(|terminal| terminal.connection) {
+                Some(Connection::Closed) => self.close_session(&id),
+                Some(_) => live.push(id),
+                None => {}
+            }
+        }
+        if !live.is_empty() {
+            self.close_prompt = Some(ClosePrompt::Sessions(live));
+        }
+    }
+
+    fn close_session(&mut self, id: &str) {
+        self.auth_prompts.retain(|(prompt, _)| {
+            if prompt.session_id != id { return true; }
+            let _ = self.state.auth_prompts.answer(&prompt.id, None);
+            false
+        });
+        if self.host_key_change.as_ref().is_some_and(|(owner, _)| owner == id) {
+            self.host_key_change = None;
+        }
+        match native_services::close_session_native(&self.state, id) {
+            Ok(()) => {
+                self.state
+                    .remote_edits
+                    .stop_session(&self.remote_edit_tx, id);
+                let drag_ids: Vec<_> = self
+                    .remote_drag_sources
+                    .iter()
+                    .filter_map(|(drag_id, source)| {
+                        (source.session_id.as_str() == id).then(|| drag_id.clone())
+                    })
+                    .collect();
+                for drag_id in drag_ids {
+                    self.remote_drag_sources.remove(&drag_id);
+                    crate::native_drag::cancel_remote_file_drag(&drag_id);
+                }
+                self.zmodem.remove(id);
+                self.xmodem.remove(id);
+                self.sender_runs.remove(id);
+                self.zmodem_timeout.remove(id);
+                self.zmodem_progress.remove(id);
+                self.zmodem_offer.retain(|offer| offer.id != id);
+                self.terminals.remove(id);
+                self.filer_directory_sizes.remove(id);
+                self.filer_paths.remove(&Some(id.to_owned()));
+                self.terminal_order.retain(|session_id| session_id != id);
+                let was_active = self.active.as_deref() == Some(id);
+                let pane_id = self.pane_tabs.iter().find_map(|(pane_id, tabs)| {
+                    tabs.iter()
+                        .any(|session_id| session_id == id)
+                        .then(|| pane_id.clone())
+                });
+                if let Some(pane_id) = pane_id {
+                    if let Some(tabs) = self.pane_tabs.get_mut(&pane_id) {
+                        tabs.retain(|session_id| session_id != id);
+                    }
+                    let pane_empty = self.pane_tabs.get(&pane_id).is_some_and(Vec::is_empty);
+                    let was_pane_active = self
+                        .pane_active
+                        .get(&pane_id)
+                        .is_some_and(|active| active == id);
+                    if pane_empty {
+                        self.pane_active.remove(&pane_id);
+                        if was_active && self.active_pane == pane_id {
+                            self.active = None;
+                        }
+                        if self.layout.pane_ids().len() > 1 {
+                            let adjacent = self.layout.adjacent_pane(&pane_id, 1);
+                            self.layout = self.layout.remove_pane(&pane_id).unwrap();
+                            self.pane_tabs.remove(&pane_id);
+                            if self.active_pane == pane_id {
+                                self.active_pane =
+                                    adjacent.unwrap_or_else(|| self.layout.pane_ids()[0].clone());
+                                self.active = self.pane_active.get(&self.active_pane).cloned();
+                            }
+                            self.save_layout();
+                        }
+                    } else if was_pane_active {
+                        let next_active = self
+                            .pane_tabs
+                            .get(&pane_id)
+                            .and_then(|tabs| tabs.last())
+                            .cloned();
+                        if let Some(next_active) = &next_active {
+                            self.pane_active
+                                .insert(pane_id.clone(), next_active.clone());
+                        } else {
+                            self.pane_active.remove(&pane_id);
+                        }
+                        if was_active {
+                            self.active = next_active;
+                        }
+                    }
+                } else if was_active {
+                    self.active = self.terminal_order.last().cloned();
+                }
+                if was_active {
+                    self.sync_filer_target();
+                }
+            }
+            Err(error) => self.notice = Some(format!("Could not close session: {error}")),
+        }
+    }
+
+    fn terminal_edit(&mut self, ctx: &egui::Context, command: crate::native_shortcuts::NativeShortcutCommand) {
+        use crate::native_shortcuts::NativeShortcutCommand as Command;
+        let Some(session) = self.active.as_ref().and_then(|id| self.terminals.get_mut(id)) else { return; };
+        if command == Command::Paste && session.connection == Connection::Connected {
+            let focus = if session.tmux.is_active() { session.tmux.active_terminal_focus() }
+                else { session.interaction.focus };
+            if let Some(focus) = focus {
+                ctx.memory_mut(|memory| memory.request_focus(focus));
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            return;
+        }
+        let runtime = if session.tmux.is_active() { session.tmux.active_runtime() }
+            else { Some(&mut session.runtime) };
+        let Some(runtime) = runtime else { return; };
+        match command {
+            Command::Copy => {
+                if let Some(text) = runtime.terminal().selection_text().filter(|text| !text.is_empty()) {
+                    ctx.copy_text(text);
+                }
+            }
+            Command::SelectAll => terminal::select_all(runtime.terminal_mut()),
+            _ => {}
+        }
+    }
+
+    fn process_shortcuts(&mut self, ctx: &egui::Context, app_commands: bool) {
+        use crate::native_shortcuts::NativeShortcutCommand as Command;
+        let overrides = &self.preferences.shortcuts;
+        let terminal_focused = app_commands && self.active.as_ref().and_then(|id| self.terminals.get(id)).is_some_and(|session| {
+            if session.tmux.is_active() { session.tmux.has_terminal_focus(ctx) }
+            else { session.interaction.focus.is_some_and(|id| ctx.memory(|memory| memory.has_focus(id))) }
+        });
+        let mut commands = Vec::new();
+        let mut text_paste = false;
+        ctx.input_mut(|input| {
+            input.events.retain_mut(|event| {
+                if app_commands {
+                    if let Some(command) = crate::native_shortcuts::match_native_shortcut(event, overrides) {
+                        if terminal_focused || !matches!(command, Command::Copy | Command::Paste | Command::SelectAll) {
+                            commands.push(command);
+                            return false;
+                        }
+                    }
+                }
+                if !terminal_focused {
+                    if let Some(clipboard) = crate::native_shortcuts::text_clipboard_shortcut(event) {
+                        if matches!(clipboard, egui::Event::Paste(_)) {
+                            text_paste = true;
+                            return false;
+                        }
+                        *event = clipboard;
+                    }
+                }
+                true
+            });
+        });
+        if text_paste {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        let mut preferences_changed = false;
+        for command in commands {
+            match command {
+                Command::NewSession => self.start_new_session(),
+                Command::CloseSession => {
+                    if let Some(id) = self.active.clone() {
+                        self.request_close_sessions(vec![id]);
+                    }
+                }
+                Command::SplitRight => self.split_active_pane(Side::Right),
+                Command::SplitDown => self.split_active_pane(Side::Down),
+                Command::PrevPane | Command::NextPane => {
+                    if let Some(pane_id) = self.layout.adjacent_pane(
+                        &self.active_pane,
+                        if command == Command::NextPane { 1 } else { -1 },
+                    ) {
+                        self.activate_pane(&pane_id);
+                    }
+                }
+                Command::Find => self.search_active_terminal(false),
+                Command::FindNext => self.search_active_terminal(true),
+                Command::Clear => self.clear_active_terminal(),
+                Command::RevealCwd => self.reveal_active_cwd(),
+                Command::PrevTab | Command::NextTab => self.cycle_session(if command == Command::NextTab { 1 } else { -1 }),
+                Command::Tab(number) => {
+                    if let Some(id) = self
+                        .terminal_order
+                        .get(usize::from(number.saturating_sub(1)))
+                        .cloned()
+                    {
+                        self.activate_session(&id);
+                    }
+                }
+                Command::PanelSessions => {
+                    self.preferences.panels.sessions = !self.preferences.panels.sessions;
+                    preferences_changed = true;
+                }
+                Command::PanelFiler => {
+                    self.preferences.panels.filer = !self.preferences.panels.filer;
+                    preferences_changed = true;
+                }
+                Command::PanelSender => {
+                    self.preferences.panels.sender = !self.preferences.panels.sender;
+                    preferences_changed = true;
+                }
+                Command::Copy | Command::Paste | Command::SelectAll => self.terminal_edit(ctx, command),
+            }
+        }
+        if preferences_changed {
+            if let Err(error) = self.preferences.save() {
+                self.notice = Some(format!("Could not save shortcuts: {error}"));
+            }
+        }
+    }
+
+    fn reveal_cwd(&mut self, id: &str, path: String, supports_remote_files: bool) {
+        if self.active.as_deref() != Some(id) { return; }
+        self.sync_filer_target();
+        if self.filer_is_offline() || (supports_remote_files && self.filer_target.as_deref() != Some(id)) { return; }
+        self.preferences.panels.filer = true;
+        self.load_filer_path(path);
+    }
+
+    fn handle_terminal_output(&mut self, id: &str, bytes: Vec<u8>) {
+        if let Some(terminal) = self.terminals.get_mut(id) {
+            terminal.tmux.set_config(&terminal.config);
+            let was_tmux = terminal.tmux.is_active();
+            let bytes = terminal.tmux.ingest(bytes);
+            if was_tmux && !terminal.tmux.is_active() {
+                terminal.grid_size = (0, 0);
+            }
+            terminal.advance_output(&bytes, false);
+        }
+    }
+
+    fn poll_messages(&mut self) {
+        self.sync_filer_target();
+        while let Ok(result) = self.cwd_rx.try_recv() {
+            match result.result {
+                Ok(path) if self.terminals.contains_key(&result.id) => {
+                    let supports_remote_files = self
+                        .terminals
+                        .get(&result.id)
+                        .is_some_and(|session| session.info.supports_remote_files);
+                    self.reveal_cwd(&result.id, path, supports_remote_files);
+                    if let Err(error) = self.preferences.save() {
+                        self.notice = Some(format!("Could not save panel layout: {error}"));
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.notice = Some(format!("Could not query working directory: {error}"))
+                }
+            }
+        }
+        while let Ok(opened) = self.open_rx.try_recv() {
+            match opened.result {
+                Ok(OpenSessionOutcome::Connected { info }) => {
+                    if let Some(terminal) = self.terminals.get_mut(&opened.id)
+                        .filter(|terminal| terminal.connection == Connection::Connecting)
+                    {
+                        terminal.info = info;
+                        terminal.connection = Connection::Connected;
+                        terminal.status = "Connected".into();
+                        self.notice = Some("Connected".into());
+                    } else {
+                        let _ = native_services::close_session_native(&self.state, &opened.id);
+                    }
+                    self.sync_filer_target();
+                }
+                Ok(OpenSessionOutcome::HostKeyChanged { change }) => {
+                    if self.terminals.contains_key(&opened.id) {
+                        self.host_key_change = Some((opened.id, change));
+                    }
+                }
+                Err(error) => {
+                    if self.terminals.contains_key(&opened.id) {
+                        self.end_connection(&opened.id, format!("Connection failed: {error}"));
+                    }
+                }
+            }
+        }
+        while let Ok(result) = self.zmodem_rx.try_recv() {
+            match result.result {
+                Ok(()) => {
+                    let actions = self
+                        .zmodem
+                        .get_mut(&result.id)
+                        .map(|bridge| bridge.wire_written(result.written))
+                        .unwrap_or_default();
+                    self.zmodem_timeout
+                        .insert(result.id.clone(), Instant::now() + Duration::from_secs(10));
+                    self.apply_zmodem_actions(&result.id, actions);
+                }
+                Err(error) => {
+                    let actions = self
+                        .zmodem
+                        .get_mut(&result.id)
+                        .map(|bridge| bridge.wire_failed(error.to_string()))
+                        .unwrap_or_default();
+                    self.zmodem_timeout.remove(&result.id);
+                    self.apply_zmodem_actions(&result.id, actions);
+                    self.notice = Some(format!("ZMODEM wire write failed: {error}"));
+                }
+            }
+        }
+        while let Ok(event) = self.remote_drag_rx.try_recv() {
+            match event {
+                crate::native_drag::RemoteDragEvent::Write {
+                    drag_id,
+                    token,
+                    destination,
+                } => {
+                    let Some(source) = self.remote_drag_sources.get_mut(&drag_id) else {
+                        crate::native_drag::finish_remote_file_drag(
+                            &token,
+                            Some("Remote drag source is no longer available".into()),
+                        );
+                        continue;
+                    };
+                    source.pending_writes += 1;
+                    source.expires_at = None;
+                    self.start_remote_promise_write(drag_id, token, destination);
+                }
+                crate::native_drag::RemoteDragEvent::Ended { drag_id, dropped } => {
+                    if dropped {
+                        if let Some(source) = self.remote_drag_sources.get_mut(&drag_id) {
+                            source.ended = true;
+                            if source.pending_writes == 0 {
+                                source.expires_at = Some(Instant::now() + Duration::from_secs(60));
+                            }
+                        }
+                    } else {
+                        self.remote_drag_sources.remove(&drag_id);
+                        crate::native_drag::cancel_remote_file_drag(&drag_id);
+                    }
+                }
+            }
+        }
+        let event_sources: Vec<_> = self.terminals.iter()
+            .filter(|(_, terminal)| terminal.events.as_ref().is_some_and(|events| !events.is_empty()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for source in event_sources {
+            for _ in 0..256 {
+                let Some(event) = self.terminals.get_mut(&source).and_then(|terminal| terminal.events.as_mut())
+                    .and_then(|events| events.try_recv().ok())
+                else { break; };
+            match event {
+                SessionEvent::Output { id, data } => {
+                    if !self.terminals.get(&id).is_some_and(|terminal| terminal.connection != Connection::Closed) { continue; }
+                    if let Some(transfer) = self.xmodem.get_mut(&id).filter(|transfer| transfer.accepts_input()) {
+                        let actions = transfer.protocol.ingest(&data);
+                        self.apply_xmodem_actions(&id, actions);
+                        continue;
+                    }
+                    if self.terminals.get(&id).is_some_and(|terminal| terminal.tmux.is_active()) {
+                        self.handle_terminal_output(&id, data);
+                        continue;
+                    }
+                    let actions = self.zmodem.entry(id.clone()).or_default().ingest(&data);
+                    self.apply_zmodem_actions(&id, actions);
+                    if self.zmodem.get(&id).is_some_and(ZmodemBridge::is_active) {
+                        self.zmodem_timeout
+                            .insert(id, Instant::now() + Duration::from_secs(10));
+                    }
+                }
+                SessionEvent::State { id, state, message } => {
+                    if !self.terminals.get(&id).is_some_and(|terminal| terminal.connection != Connection::Closed) { continue; }
+                    let text = message.map_or_else(|| state.clone(), |m| format!("{state}: {m}"));
+                    if state == "closed" || state == "error" {
+                        let _ = native_services::close_session_native(&self.state, &id);
+                        self.end_connection(&id, text);
+                    } else if let Some(terminal) = self.terminals.get_mut(&id) {
+                        terminal.status = text;
+                    }
+                }
+                SessionEvent::AuthPrompt(prompt) => {
+                    let answers = vec![String::new(); prompt.prompts.len()];
+                    self.auth_prompts.push_back((prompt, answers));
+                }
+            }
+            }
+        }
+        while let Ok(event) = self.remote_edit_rx.try_recv() {
+            let status = event.message.unwrap_or_else(|| event.status.to_string());
+            self.notice = Some(format!("Remote file {}: {status}", event.name));
+        }
+        self.poll_xmodem();
+        let mut tmux_cwd = None;
+        for (id, terminal) in &mut self.terminals {
+            if let Some(result) = terminal.tmux.take_cwd() {
+                if self.active.as_ref() == Some(id) {
+                    tmux_cwd = Some((id.clone(), terminal.info.supports_remote_files, result));
+                }
+            }
+            for bytes in terminal.tmux.take_writes() {
+                if let Err(error) = self.state.sessions.send(id, SessionCommand::Write(bytes)) {
+                    self.notice = Some(format!("tmux input failed: {error}"));
+                }
+            }
+            while let Ok(bytes) = terminal.channels.try_recv_input() {
+                if self.xmodem.contains_key(id) || self.zmodem.get(id).is_some_and(ZmodemBridge::is_active)
+                    || terminal.tmux.is_active() || terminal.connection != Connection::Connected { continue; }
+                let text = String::from_utf8_lossy(&bytes);
+                if let Err(error) = self.state.sessions.write_text(id, &text) {
+                    self.notice = Some(format!("Input failed: {error}"));
+                }
+            }
+        }
+        if let Some((id, remote, result)) = tmux_cwd {
+            match result {
+                Ok(path) => {
+                    self.reveal_cwd(&id, path, remote);
+                    if let Err(error) = self.preferences.save() {
+                        self.notice = Some(format!("Could not save panel layout: {error}"));
+                    }
+                }
+                Err(error) => self.notice = Some(error),
+            }
+        }
+        let now = Instant::now();
+        let expired_remote_drags: Vec<String> = self
+            .remote_drag_sources
+            .iter()
+            .filter_map(|(drag_id, source)| {
+                source
+                    .expires_at
+                    .is_some_and(|deadline| deadline <= now)
+                    .then(|| drag_id.clone())
+            })
+            .collect();
+        for drag_id in expired_remote_drags {
+            self.remote_drag_sources.remove(&drag_id);
+            crate::native_drag::cancel_remote_file_drag(&drag_id);
+        }
+        let expired: Vec<_> = self
+            .zmodem_timeout
+            .iter()
+            .filter_map(|(id, deadline)| {
+                (*deadline <= now
+                    && !self
+                        .zmodem_offer
+                        .iter()
+                        .any(|offer| offer.id.as_str() == id.as_str()))
+                .then(|| id.clone())
+            })
+            .collect();
+        for id in expired {
+            let actions = self
+                .zmodem
+                .get_mut(&id)
+                .filter(|bridge| bridge.is_active())
+                .map(ZmodemBridge::timeout)
+                .unwrap_or_default();
+            self.zmodem_timeout
+                .insert(id.clone(), Instant::now() + Duration::from_secs(10));
+            self.apply_zmodem_actions(&id, actions);
+        }
+        while let Ok(result) = self.filer_aux_rx.try_recv() {
+            match result {
+                FilerAuxResult::OpenedWith(path) => self.remember_filer_application(path),
+                FilerAuxResult::DirectorySizes { session_id, directory, request, name, result } => {
+                    self.filer_size_pending.remove(&session_id);
+                    let active = request == self.filer_request && self.filer_target.as_deref() == Some(&session_id);
+                    match result {
+                        Ok(sizes) if self.terminals.contains_key(&session_id) => {
+                            if active {
+                                self.filer_size_result = sizes.get(&directory).map(|&size| (name, true, size));
+                            }
+                            let now = Instant::now();
+                            self.filer_directory_sizes.retain(|_, cached| {
+                                cached.retain(|_, size| size.at(now).is_some());
+                                !cached.is_empty()
+                            });
+                            self.filer_directory_sizes.entry(session_id).or_default().extend(
+                                sizes.into_iter().map(|(path, bytes)| (path, native_filer::CachedDirectorySize::new(bytes, now))),
+                            );
+                        }
+                        Err(error) if active => self.filer_error = Some(error.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        while let Ok(result) = self.filer_rx.try_recv() {
+            if let Some(id) = result.transfer_id.as_deref() {
+                if self.active_transfer.as_deref() == Some(id) {
+                    self.active_transfer = None;
+                    self.transfer_progress = None;
+                }
+            }
+            if result.request != self.filer_request {
+                if let Some((path, _)) = result.drag_out.as_ref() {
+                    if let Err(error) = fs_local::remove_drag_staging(path) {
+                        eprintln!("EdgeTerm: could not remove stale drag staging: {error}");
+                    }
+                }
+                continue;
+            }
+            if let Some(drag_out) = result.drag_out {
+                self.ready_drag = Some(drag_out);
+            }
+            self.filer_loading = false;
+            match result.result {
+                Ok(listing) => {
+                    self.filer_path.clone_from(&listing.path);
+                    self.filer_paths.insert(self.filer_target.clone(), listing.path.clone());
+                    self.filer_listing = Some(listing);
+                    self.filer_error = None;
+                }
+                Err(error) => {
+                    self.filer_listing = None;
+                    self.filer_error = Some(error.to_string());
+                }
+            }
+        }
+        while let Ok(update) = self.progress_rx.try_recv() {
+            if self.active_transfer.as_deref() == Some(update.id.as_str()) {
+                self.transfer_progress = Some(update.progress);
+            }
+        }
+        while let Ok(result) = self.remote_drag_done_rx.try_recv() {
+            crate::native_drag::finish_remote_file_drag(
+                &result.token,
+                result.result.as_ref().err().cloned(),
+            );
+            if self.active_transfer.as_deref() == Some(result.transfer_id.as_str()) {
+                self.active_transfer = None;
+                self.transfer_progress = None;
+            }
+            if let Some(source) = self.remote_drag_sources.get_mut(&result.drag_id) {
+                source.pending_writes = source.pending_writes.saturating_sub(1);
+                if source.ended && source.pending_writes == 0 {
+                    source.expires_at = Some(Instant::now() + Duration::from_secs(60));
+                }
+            }
+            if let Err(error) = result.result {
+                self.notice = Some(format!("Remote drag failed: {error}"));
+            }
+        }
+        while let Ok(result) = self.update_rx.try_recv() {
+            match result {
+                NativeUpdateResult::Checked(Ok(check)) => {
+                    self.update_operation = UpdateOperation::Idle;
+                    self.update_error = None;
+                    if !check.update_available {
+                        self.notice = Some("EdgeTerm is up to date".into());
+                    }
+                    self.update_check = Some(check);
+                }
+                NativeUpdateResult::Checked(Err(error)) => {
+                    self.update_operation = UpdateOperation::Idle;
+                    self.update_error = Some(error);
+                }
+                NativeUpdateResult::Applied(Ok(())) => {
+                    self.update_operation = UpdateOperation::Idle;
+                    self.close_after_update = true;
+                }
+                NativeUpdateResult::Applied(Err(error)) => {
+                    self.update_operation = UpdateOperation::Idle;
+                    self.update_error = Some(error);
+                }
+            }
+        }
+    }
+
+    fn show_menu_dialog(&mut self, ctx: &egui::Context, use_zh: bool) {
+        let Some(dialog) = self.menu_dialog else { return; };
+        let tr = |en, zh| if use_zh { zh } else { en };
+        let mut confirm_clicked = false;
+        let mut cancel_clicked = false;
+        let modal = egui::Modal::new(egui::Id::unique("native-menu-dialog")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+            ui.spacing_mut().item_spacing.y = 10.0;
+            let confirm = match dialog {
+                MenuDialog::ClearHistory => {
+                    ui.heading(tr("Clear Command History", "清除命令历史"));
+                    ui.separator();
+                    ui.label(tr("Delete the recorded command history used for inline suggestions?", "删除用于行内建议的命令历史记录？"));
+                    Some(tr("Clear", "清除"))
+                }
+                MenuDialog::RestoreDefaults => {
+                    ui.heading(tr("Restore Default Settings", "恢复默认设置"));
+                    ui.separator();
+                    ui.label(tr(
+                        "Restore the default panel layout, theme, fonts, scrollback, command suggestions, keyboard shortcuts and clipboard settings?",
+                        "将面板布局、主题、字体、回滚、命令建议、键盘快捷键和剪贴板设置恢复为默认设置？",
+                    ));
+                    Some(tr("Restore", "恢复"))
+                }
+                MenuDialog::About => {
+                    ui.heading(tr("About EdgeTerm", "关于 EdgeTerm"));
+                    ui.separator();
+                    ui.strong(format!("EdgeTerm {}", env!("CARGO_PKG_VERSION")));
+                    ui.label(tr("A small, fast terminal, SSH, SFTP, FTP and serial client.", "轻量快速的终端、SSH、SFTP、FTP 和串口客户端。"));
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Made by miskin", "作者 miskin"));
+                        ui.hyperlink_to("github.com/jinmeng3/EdgeTerm", "https://github.com/jinmeng3/EdgeTerm");
+                    });
+                    ui.collapsing(tr("Material Icon Theme license", "Material Icon Theme 许可证"), |ui| {
+                        ui.label(crate::native_file_icons::LICENSE);
+                    });
+                    None
+                }
+            };
+            if let Some(label) = confirm {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    confirm_clicked = ui.button(label).clicked();
+                    cancel_clicked = ui.button(tr("Cancel", "取消")).clicked();
+                });
+            }
+        });
+        if confirm_clicked || cancel_clicked || modal.should_close() { self.menu_dialog = None; }
+        if !confirm_clicked { return; }
+        match dialog {
+            MenuDialog::ClearHistory => {
+                self.notice = Some(match self.state.store.clear_command_history() {
+                    Ok(()) => tr("Command history cleared", "命令历史已清除").to_owned(),
+                    Err(error) => format!("{}: {error}", tr("Could not clear command history", "无法清除命令历史")),
+                });
+            }
+            MenuDialog::RestoreDefaults => self.apply_settings_action(SettingsAction::ResetToDefaults, ctx),
+            MenuDialog::About => {}
+        }
+    }
+
+    fn show_close_prompt(&mut self, ctx: &egui::Context, use_zh: bool, enter: bool, escape: bool) {
+        let Some(prompt) = &self.close_prompt else { return; };
+        let quitting = matches!(prompt, ClosePrompt::Quit);
+        let live: Vec<_> = match prompt {
+            ClosePrompt::Quit => self.terminal_order.iter()
+                .filter_map(|id| self.terminals.get(id))
+                .filter(|terminal| terminal.connection != Connection::Closed)
+                .collect(),
+            ClosePrompt::Sessions(ids) => ids.iter().filter_map(|id| self.terminals.get(id)).collect(),
+        };
+        let tr = |en, zh| if use_zh { zh } else { en };
+        let dialog = egui::Modal::new(egui::Id::unique("native-close-prompt")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 410.0));
+            let count = live.len();
+            let limit = if quitting { 4 } else { 6 };
+            if quitting {
+                ui.heading(tr("Quit EdgeTerm", "退出 EdgeTerm"));
+                ui.label(if use_zh { format!("还有 {count} 个活动会话，确定退出吗？") }
+                    else if count == 1 { "Quit with 1 active session?".to_owned() }
+                    else { format!("Quit with {count} active sessions?") });
+            } else if let [terminal] = live.as_slice() {
+                ui.heading(tr("Close Session", "关闭会话"));
+                ui.label(if use_zh { format!("关闭 {}？", terminal.info.name) }
+                    else { format!("Close {}?", terminal.info.name) });
+            } else {
+                ui.heading(tr("Close Sessions", "关闭会话"));
+                ui.label(if use_zh { format!("关闭 {count} 个会话？") }
+                    else { format!("Close {count} sessions?") });
+            }
+            ui.separator();
+            for terminal in live.iter().take(limit) {
+                let info = &terminal.info;
+                if quitting {
+                    ui.label(format!("{} · {}", info.name, info.protocol));
+                } else if count == 1 {
+                    ui.label(format!("{} · {}", info.protocol, info.address));
+                } else {
+                    ui.label(format!("{} · {} · {}", info.name, info.protocol, info.address));
+                }
+            }
+            if count > limit {
+                let remaining = count - limit;
+                ui.label(if use_zh { format!("… 以及另外 {remaining} 个会话") }
+                    else { format!("… and {remaining} more sessions") });
+            }
+            let connecting = live.iter().any(|terminal| terminal.connection == Connection::Connecting);
+            let connected = live.iter().any(|terminal| terminal.connection == Connection::Connected);
+            ui.label(egui::RichText::new(match (quitting, connecting, connected, count) {
+                (true, ..) => tr("All connections will be disconnected and their terminal output discarded.", "所有连接将断开，终端输出将丢弃。"),
+                (_, true, true, _) => tr("Connected sessions will be disconnected and their terminal output discarded. Connection attempts will be cancelled.", "已连接的会话将断开，终端输出将丢弃。正在连接的会话将取消。"),
+                (_, true, false, 1) => tr("The connection attempt will be cancelled.", "连接尝试将取消。"),
+                (_, true, false, _) => tr("The connection attempts will be cancelled.", "连接尝试将取消。"),
+                (_, false, _, 1) => tr("The session will be disconnected and its terminal output discarded.", "会话将断开，终端输出将丢弃。"),
+                _ => tr("The sessions will be disconnected and their terminal output discarded.", "会话将断开，终端输出将丢弃。"),
+            }).weak());
+            ui.separator();
+            let confirm_label = if quitting { tr("Quit", "退出") } else { tr("Close", "关闭") };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let confirm = ui.add(egui::Button::new(egui::RichText::new(confirm_label).color(egui::Color32::WHITE))
+                    .fill(ui.visuals().error_fg_color)).clicked();
+                let cancel = ui.button(tr("Cancel", "取消")).clicked();
+                (confirm, cancel)
+            }).inner
+        });
+        let (confirm, cancel) = dialog.inner;
+        if confirm || enter {
+            match self.close_prompt.take() {
+                Some(ClosePrompt::Quit) => {
+                    self.quit_confirmed = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(ClosePrompt::Sessions(ids)) => {
+                    for id in ids { self.close_session(&id); }
+                }
+                None => {}
+            }
+        } else if cancel || escape || dialog.should_close() {
+            self.close_prompt = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MenuDialog {
+    ClearHistory,
+    RestoreDefaults,
+    About,
+}
+
+enum ClosePrompt {
+    Sessions(Vec<String>),
+    Quit,
+}
+
+impl eframe::App for NativeApp {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.poll_messages();
+        let ctx = ui.ctx().clone();
+        let use_zh = self.preferences.language.starts_with("zh");
+        crate::native_panel_style::set_chinese(&ctx, use_zh);
+        let tr = |en, zh| if use_zh { zh } else { en };
+        if ctx.input(|input| input.viewport().close_requested()) && !self.quit_confirmed
+            && self.terminals.values().any(|terminal| terminal.connection != Connection::Closed)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_prompt = Some(ClosePrompt::Quit);
+        }
+        #[cfg(target_os = "macos")]
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::MAC_CMD, egui::Key::Q)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let (close_enter, close_escape) = if self.close_prompt.is_some() {
+            ctx.input_mut(|input| (
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            ))
+        } else { (false, false) };
+        let modal_prompt = self.host_key_change.is_some() || !self.auth_prompts.is_empty()
+            || self.confirm_remove.is_some() || self.upload_dialog.is_some() || self.confirm_download.is_some();
+        let modal_prompt = modal_prompt || self.filer_size_result.is_some();
+        let (prompt_enter, prompt_escape) = if modal_prompt && self.close_prompt.is_none() {
+            ctx.input_mut(|input| (
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            ))
+        } else { (false, false) };
+        if let Some(dialog) = &mut self.shortcut_dialog {
+            dialog.capture(&ctx, use_zh);
+        } else {
+            self.process_shortcuts(&ctx, self.settings_draft.is_none() && self.menu_dialog.is_none()
+                && self.close_prompt.is_none() && !modal_prompt);
+        }
+        let mut preferences_changed = false;
+        let mut file_action = None;
+        let mut xmodem_request = None;
+        let mut detach_tmux = false;
+        let mut start_new_session = false;
+        let mut close_active_session = false;
+        let mut toggle_active_connection = false;
+        let mut clear_terminal = false;
+        let mut edit_terminal = None;
+        let mut find_terminal = false;
+        let mut find_next_match = false;
+        let mut split_side = None;
+        let mut visuals_changed = false;
+        let mut reveal_current_directory = false;
+        let mut session_delta = 0_i32;
+        let mut pane_delta = 0_i32;
+        let shortcut_bindings = self.preferences.shortcuts.clone();
+        let colors = palette(self.preferences.theme);
+        use crate::native_shortcuts::NativeShortcutCommand as Command;
+        let shortcut_hint = |command| crate::native_shortcuts::binding_label(&shortcut_bindings, command);
+        egui::Panel::top("native-header").exact_size(28.0)
+            .frame(egui::Frame::NONE.fill(colors.chrome).inner_margin(egui::Margin::symmetric(8, 1)))
+            .show(ui, |ui| {
+            let header_rect = ui.max_rect();
+            let menus = egui::MenuBar::new().ui(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().button_padding = egui::vec2(6.0, 0.0);
+                if let Some(icon) = &self.app_icon {
+                    let icon = ui.image((icon.id(), egui::Vec2::splat(16.0)));
+                    if titlebar::CUSTOM_CAPTION && icon.interact(egui::Sense::click()).double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    ui.add_space(4.0);
+                }
+                titlebar::menu(ui, if use_zh { "会话" } else { "Session" }, &colors, |ui| {
+                    let hint = shortcut_hint(Command::NewSession);
+                    if titlebar::menu_action(ui, if use_zh { "新建会话…" } else { "New Session…" }, Some(&hint), true).clicked() {
+                        start_new_session = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    for (command, label, delta) in [
+                        (Command::PrevTab, if use_zh { "上一个会话" } else { "Previous Session" }, -1),
+                        (Command::NextTab, if use_zh { "下一个会话" } else { "Next Session" }, 1),
+                    ] {
+                        let hint = shortcut_hint(command);
+                        if titlebar::menu_action(ui, label, Some(&hint), true).clicked() {
+                            session_delta = delta;
+                            ui.close();
+                        }
+                    }
+                    for (command, label, delta) in [
+                        (Command::PrevPane, if use_zh { "上一个窗格" } else { "Previous Pane" }, -1),
+                        (Command::NextPane, if use_zh { "下一个窗格" } else { "Next Pane" }, 1),
+                    ] {
+                        let hint = shortcut_hint(command);
+                        if titlebar::menu_action(ui, label, Some(&hint), true).clicked() {
+                            pane_delta = delta;
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    let active_session = self.active.as_ref().and_then(|id| self.terminals.get(id));
+                    let connection_label = match active_session.map(|session| session.connection) {
+                        Some(Connection::Connected) if use_zh => "断开会话",
+                        Some(Connection::Connected) => "Disconnect Session",
+                        _ if use_zh => "重新连接会话",
+                        _ => "Reconnect Session",
+                    };
+                    if titlebar::menu_action(ui, connection_label, None,
+                        active_session.is_some_and(|session| session.connection != Connection::Connecting)).clicked() {
+                        toggle_active_connection = true;
+                        ui.close();
+                    }
+                    let hint = shortcut_hint(Command::CloseSession);
+                    if titlebar::menu_action(ui, if use_zh { "关闭会话" } else { "Close Session" }, Some(&hint), self.active.is_some()).clicked() {
+                        close_active_session = true;
+                        ui.close();
+                    }
+                    ui.menu_button(tr("File Transfer", "文件传输"), |ui| {
+                        let can_start = self.can_start_xmodem();
+                        for (label, request) in [
+                            (tr("Send via XMODEM…", "通过 XMODEM 发送…"), XmodemRequest::Send(crate::native_xmodem::BlockSize::Bytes128)),
+                            (tr("Send via XMODEM-1K…", "通过 XMODEM-1K 发送…"), XmodemRequest::Send(crate::native_xmodem::BlockSize::Bytes1024)),
+                            (tr("Receive via XMODEM…", "通过 XMODEM 接收…"), XmodemRequest::Receive),
+                        ] {
+                            if titlebar::menu_action(ui, label, None, can_start).clicked() {
+                                xmodem_request = Some(request);
+                                ui.close();
+                            }
+                        }
+                        if self.active.as_ref().is_some_and(|id| self.xmodem.contains_key(id))
+                            && titlebar::menu_action(ui, if use_zh { "取消 XMODEM 传输" } else { "Cancel Transfer" }, None, true).clicked()
+                        {
+                            xmodem_request = Some(XmodemRequest::Cancel);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if titlebar::menu_action(ui, if use_zh { "通过 ZMODEM 发送文件…" } else { "Send files with ZMODEM…" }, None, true).clicked() {
+                            file_action = Some(4);
+                            ui.close();
+                        }
+                        if self.active.as_ref().and_then(|id| self.zmodem.get(id)).is_some_and(ZmodemBridge::is_active)
+                            && titlebar::menu_action(ui, if use_zh { "取消 ZMODEM 传输" } else { "Cancel ZMODEM transfer" }, None, true).clicked()
+                        {
+                            file_action = Some(5);
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(tr("Timestamp & Line", "时间戳和行号"), |ui| {
+                        for (mode, label) in [
+                            ("both", tr("Timestamp + Line Number", "时间戳和行号")),
+                            ("line", tr("Line Number Only", "仅行号")),
+                            ("time", tr("Timestamp Only", "仅时间戳")),
+                            ("off", tr("No Gutter", "不显示边栏")),
+                        ] {
+                            if titlebar::menu_radio(ui, self.preferences.gutter_mode == mode, label).clicked() {
+                                self.preferences.gutter_mode = mode.to_owned();
+                                preferences_changed = true;
+                                visuals_changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    for (label, action) in [
+                        (tr("Export Data…", "导出数据…"), 0),
+                        (tr("Import Data…", "导入数据…"), 1),
+                        (tr("Import OpenSSH Config…", "导入 OpenSSH 配置…"), 3),
+                    ] {
+                        if titlebar::menu_action(ui, label, None, true).clicked() {
+                            file_action = Some(action);
+                            ui.close();
+                        }
+                    }
+                    if self.active.as_ref().and_then(|id| self.terminals.get(id)).is_some_and(|session| session.tmux.is_active())
+                    {
+                        if titlebar::menu_action(ui, if use_zh { "分离 tmux" } else { "Detach tmux" }, None, true).clicked() {
+                            detach_tmux = true;
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if titlebar::menu_action(ui, if use_zh { "退出" } else { "Quit" }, None, true).clicked() {
+                        file_action = Some(2);
+                        ui.close();
+                    }
+                });
+                titlebar::menu(ui, if use_zh { "编辑" } else { "Edit" }, &colors, |ui| {
+                    for (command, label) in [
+                        (Command::Copy, tr("Copy", "复制")),
+                        (Command::Paste, tr("Paste", "粘贴")),
+                        (Command::SelectAll, tr("Select All", "全选")),
+                    ] {
+                        let hint = shortcut_hint(command);
+                        if titlebar::menu_action(ui, label, Some(&hint), self.active.is_some()).clicked() {
+                            edit_terminal = Some(command);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if titlebar::menu_checkbox(ui, &mut self.preferences.copy_on_select, tr("Copy on Select", "选中即复制"), None).clicked() {
+                        preferences_changed = true;
+                        visuals_changed = true;
+                    }
+                    if titlebar::menu_checkbox(ui, &mut self.preferences.paste_warning, tr("Warn Before Multi-line Paste", "多行粘贴前警告"), None).clicked() {
+                        preferences_changed = true;
+                        visuals_changed = true;
+                    }
+                    ui.menu_button(tr("Programs Can Set Clipboard", "程序可设置剪贴板"), |ui| {
+                        for (value, label) in [("ask", tr("Ask", "询问")), ("allow", tr("Allow", "允许")), ("deny", tr("Deny", "拒绝"))] {
+                            if titlebar::menu_radio(ui, self.preferences.program_clipboard == value, label).clicked() {
+                                value.clone_into(&mut self.preferences.program_clipboard);
+                                preferences_changed = true;
+                                visuals_changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    if !cfg!(target_os = "macos") {
+                        ui.separator();
+                        ui.menu_button(tr("Right Click", "右键操作"), |ui| {
+                            for (value, label) in [
+                                ("menu", tr("Show Menu", "显示菜单")),
+                                ("copyPaste", if self.preferences.copy_on_select { tr("Paste", "粘贴") } else { tr("Copy or Paste", "复制或粘贴") }),
+                            ] {
+                                if titlebar::menu_radio(ui, self.preferences.right_click_action == value, label).clicked() {
+                                    value.clone_into(&mut self.preferences.right_click_action);
+                                    preferences_changed = true;
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    ui.separator();
+                    let hint = shortcut_hint(Command::Clear);
+                    if titlebar::menu_action(ui, tr("Clear Buffer", "清空终端内容"), Some(&hint), self.active.is_some()).clicked() {
+                        clear_terminal = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if titlebar::menu_checkbox(ui, &mut self.preferences.suggestions_enabled, tr("Command Suggestions", "命令建议"), None).clicked() {
+                        preferences_changed = true;
+                    }
+                    if titlebar::menu_action(ui, tr("Clear Command History…", "清除命令历史…"), None, true).clicked() {
+                        self.menu_dialog = Some(MenuDialog::ClearHistory);
+                        ui.close();
+                    }
+                });
+                titlebar::menu(ui, if use_zh { "搜索" } else { "Search" }, &colors, |ui| {
+                    let hint = shortcut_hint(Command::Find);
+                    if titlebar::menu_action(ui, if use_zh { "查找…" } else { "Find…" }, Some(&hint), self.active.is_some()).clicked() {
+                        find_terminal = true;
+                        ui.close();
+                    }
+                    let hint = shortcut_hint(Command::FindNext);
+                    if titlebar::menu_action(ui, if use_zh { "查找下一个" } else { "Find Next" }, Some(&hint), self.active.is_some()).clicked() {
+                        find_next_match = true;
+                        ui.close();
+                    }
+                });
+                titlebar::menu(ui, if use_zh { "视图" } else { "View" }, &colors, |ui| {
+                    if titlebar::menu_checkbox(ui, &mut self.preferences.panels.sessions,
+                        if use_zh { "会话" } else { "Session" }, Some(&shortcut_hint(Command::PanelSessions))).clicked() {
+                        preferences_changed = true;
+                    }
+                    if titlebar::menu_checkbox(ui, &mut self.preferences.panels.filer,
+                        if use_zh { "文件管理器" } else { "Filer" }, Some(&shortcut_hint(Command::PanelFiler))).clicked() {
+                        preferences_changed = true;
+                    }
+                    if titlebar::menu_checkbox(ui, &mut self.preferences.panels.sender,
+                        if use_zh { "命令发送器" } else { "Sender" }, Some(&shortcut_hint(Command::PanelSender))).clicked() {
+                        preferences_changed = true;
+                    }
+                    ui.menu_button(if use_zh { "面板布局" } else { "Panel Layout" }, |ui| {
+                        for (panel_index, (panel, panel_en, panel_zh)) in [
+                            ("sessions", "Session", "会话面板"),
+                            ("filer", "Filer", "文件管理器"),
+                            ("sender", "Sender", "命令发送器"),
+                        ].into_iter().enumerate() {
+                            if panel_index > 0 { ui.separator(); }
+                            for (dock, dock_en, dock_zh) in [
+                                ("left", "Left", "左侧"), ("right", "Right", "右侧"), ("bottom", "Bottom", "底部"),
+                            ] {
+                                let label = if use_zh { format!("{panel_zh}放在{dock_zh}") }
+                                    else { format!("{panel_en} on {dock_en}") };
+                                if titlebar::menu_radio(ui, panel_dock(&self.preferences, panel, "left") == dock, &label).clicked() {
+                                    self.preferences.panel_docks.left.retain(|item| item != panel);
+                                    self.preferences.panel_docks.right.retain(|item| item != panel);
+                                    self.preferences.panel_docks.bottom.retain(|item| item != panel);
+                                    match dock {
+                                        "right" => self.preferences.panel_docks.right.push(panel.to_owned()),
+                                        "bottom" => self.preferences.panel_docks.bottom.push(panel.to_owned()),
+                                        _ => self.preferences.panel_docks.left.push(panel.to_owned()),
+                                    }
+                                    preferences_changed = true;
+                                }
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(if use_zh { "重置面板布局" } else { "Reset Panel Layout" }).clicked() {
+                            self.preferences.panel_docks = Default::default();
+                            preferences_changed = true;
+                            ui.close();
+                        }
+                    });
+                    ui.separator();
+                    let hint = shortcut_hint(Command::SplitRight);
+                    if titlebar::menu_action(ui, if use_zh { "向右分栏" } else { "Split Right" }, Some(&hint), true).clicked() {
+                        split_side = Some(Side::Right);
+                        ui.close();
+                    }
+                    let hint = shortcut_hint(Command::SplitDown);
+                    if titlebar::menu_action(ui, if use_zh { "向下分栏" } else { "Split Down" }, Some(&hint), true).clicked() {
+                        split_side = Some(Side::Down);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let hint = shortcut_hint(Command::RevealCwd);
+                    if titlebar::menu_action(ui, if use_zh { "在文件管理器中显示工作目录" } else { "Reveal Working Directory in Filer" }, Some(&hint), true).clicked() {
+                        reveal_current_directory = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.menu_button(if use_zh { "语言" } else { "Language" }, |ui| {
+                        if titlebar::menu_radio(ui, !use_zh, "English").clicked() {
+                            self.preferences.language = "en".into();
+                            preferences_changed = true;
+                            ui.close();
+                        }
+                        if titlebar::menu_radio(ui, use_zh, "简体中文").clicked() {
+                            self.preferences.language = "zh-CN".into();
+                            preferences_changed = true;
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(if use_zh { "主题" } else { "Theme" }, |ui| {
+                        for (theme, label) in [
+                            (Theme::Dark, "Dark"),
+                            (Theme::Light, "Light"),
+                            (Theme::SerialxDark, "Dark (serialX)"),
+                            (Theme::SerialxLight, "Light (serialX)"),
+                        ] {
+                            if titlebar::menu_radio(ui, self.preferences.theme == theme, label).clicked() {
+                                self.preferences.theme = theme;
+                                visuals_changed = true;
+                                preferences_changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if titlebar::menu_action(ui, tr("Display Settings…", "显示设置…"), None, true).clicked() {
+                        self.settings_draft = Some(self.preferences.clone());
+                        ui.close();
+                    }
+                    if titlebar::menu_action(ui, tr("Keyboard Shortcuts…", "键盘快捷键…"), None, true).clicked() {
+                        self.shortcut_dialog = Some(crate::native_shortcuts::ShortcutDialog::new(&self.preferences.shortcuts));
+                        ui.close();
+                    }
+                });
+                titlebar::menu(ui, if use_zh { "帮助" } else { "Help" }, &colors, |ui| {
+                    if titlebar::menu_action(ui, tr("Tutorial", "使用教程"), None, true).clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab("https://miskin-lee.github.io/EdgeTerm/tutorial.html"));
+                        ui.close();
+                    }
+                    if titlebar::menu_action(ui, tr("Check for Updates…", "检查更新…"), None, true).clicked() {
+                        file_action = Some(6);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if titlebar::menu_action(ui, tr("Restore Default Settings…", "恢复默认设置…"), None, true).clicked() {
+                        self.menu_dialog = Some(MenuDialog::RestoreDefaults);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if titlebar::menu_action(ui, tr("About EdgeTerm", "关于 EdgeTerm"), None, true).clicked() {
+                        self.menu_dialog = Some(MenuDialog::About);
+                        ui.close();
+                    }
+                }).rect.right()
+            });
+            let title = self.active.as_ref().and_then(|id| self.terminals.get(id))
+                .map_or_else(|| "EdgeTerm".to_owned(), |session| format!("{} - EdgeTerm", session.info.name));
+            if let Some(side) = titlebar::show(ui, header_rect, menus.inner, &title, &colors,
+                self.active.is_some(), use_zh) {
+                split_side = Some(side);
+            }
+            ui.painter().hline(header_rect.x_range(), header_rect.bottom(), egui::Stroke::new(1.0, colors.border));
+        });
+        if session_delta != 0 { self.cycle_session(session_delta); }
+        if let Some(request) = xmodem_request { self.handle_xmodem_request(request); }
+        if detach_tmux {
+            if let Some(session) = self.active.as_ref().and_then(|id| self.terminals.get_mut(id)) { session.tmux.detach(); }
+        }
+        if pane_delta != 0 {
+            if let Some(pane_id) = self.layout.adjacent_pane(&self.active_pane, pane_delta) {
+                self.activate_pane(&pane_id);
+            }
+        }
+        match file_action {
+            Some(0) => self.export_app_data(),
+            Some(1) => self.choose_app_data_import(),
+            Some(2) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(3) => self.choose_ssh_config_import(),
+            Some(4) => {
+                if self.active.is_none() {
+                    self.notice = Some("Open a session before sending files with ZMODEM".into());
+                } else if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                    self.start_zmodem_send(paths);
+                }
+            }
+            Some(5) => {
+                if let Some(id) = self.active.clone() {
+                    self.cancel_zmodem(&id);
+                }
+            }
+            Some(6) => self.handle_update_action(UpdateAction::Check),
+            _ => {}
+        }
+        if let Some(side) = split_side {
+            self.split_active_pane(side);
+        }
+        if visuals_changed {
+            apply_visuals(
+                &ctx,
+                self.preferences.theme,
+                self.preferences.panel_font_size,
+            );
+            let config = self.terminal_config();
+            for terminal in self.terminals.values_mut() {
+                terminal.config = config.clone();
+            }
+        }
+        if reveal_current_directory { self.reveal_active_cwd(); }
+        if start_new_session { self.start_new_session(); }
+        if toggle_active_connection {
+            if let Some(id) = self.active.clone() { self.toggle_connection(&id); }
+        }
+        if close_active_session {
+            if let Some(id) = self.active.clone() {
+                self.request_close_sessions(vec![id]);
+            }
+        }
+        if clear_terminal { self.clear_active_terminal(); }
+        if let Some(command) = edit_terminal { self.terminal_edit(&ctx, command); }
+        if find_terminal || find_next_match { self.search_active_terminal(find_next_match); }
+        if preferences_changed {
+            if let Err(error) = self.preferences.save() {
+                self.notice = Some(format!("Could not save preferences: {error}"));
+            }
+        }
+        let ssh_groups: Vec<_> = self
+            .state
+            .store
+            .list_groups()
+            .into_iter()
+            .filter(|group| group.kind == crate::model::SessionKind::Ssh)
+            .collect();
+        let mut ssh_decision = None;
+        if let Some((preview, selected, group_id)) = self.pending_ssh_import.as_mut() {
+            egui::Window::new(tr("Import OpenSSH config", "导入 OpenSSH 配置"))
+                .collapsible(false)
+                .default_width(560.0)
+                .show(&ctx, |ui| {
+                    ui.label(&preview.path);
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for (entry, selected) in preview.entries.iter().zip(selected.iter_mut())
+                            {
+                                let status = if entry.existing_id.is_some() {
+                                    tr(" (update existing)", "（更新已有会话）")
+                                } else {
+                                    ""
+                                };
+                                ui.checkbox(
+                                    selected,
+                                    format!(
+                                        "{}  {}@{}:{}{}",
+                                        entry.alias, entry.username, entry.host, entry.port, status
+                                    ),
+                                );
+                            }
+                        });
+                    let group_name = group_id
+                        .as_ref()
+                        .and_then(|id| ssh_groups.iter().find(|group| &group.id == id))
+                        .map(|group| group.name.as_str())
+                        .unwrap_or(tr("No group", "无分组"));
+                    egui::ComboBox::from_label(tr("Save under group", "保存到分组"))
+                        .selected_text(group_name)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(group_id, None, tr("No group", "无分组"));
+                            for group in &ssh_groups {
+                                ui.selectable_value(group_id, Some(group.id.clone()), &group.name);
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        let any_selected = selected.iter().any(|selected| *selected);
+                        if ui
+                            .add_enabled(any_selected, egui::Button::new(tr("Import selected", "导入选中项")))
+                            .clicked()
+                        {
+                            ssh_decision = Some(true);
+                        }
+                        if ui.button(tr("Cancel", "取消")).clicked() {
+                            ssh_decision = Some(false);
+                        }
+                    });
+                });
+        }
+        match ssh_decision {
+            Some(true) => self.apply_ssh_config_import(),
+            Some(false) => self.pending_ssh_import = None,
+            None => {}
+        }
+        if let Some(data) = &self.pending_app_import {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new(tr("Import EdgeTerm data", "导入 EdgeTerm 数据"))
+                .collapsible(false)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    ui.label(format!("{}: {}", tr("Profiles", "会话配置"), data.profiles.len()));
+                    ui.label(format!("{}: {}", tr("Groups", "分组"), data.groups.len()));
+                    ui.label(format!("{}: {}", tr("Sender commands", "发送器命令"), data.sender_commands.len()));
+                    ui.label(tr("Credentials in the data file are removed before import.", "导入前会移除数据文件中的凭据。"));
+                    if data.settings.is_some() {
+                        ui.checkbox(&mut self.import_settings, tr(
+                            "Import settings, including clipboard security preferences",
+                            "导入设置（包括剪贴板安全选项）",
+                        ));
+                    } else {
+                        ui.label(tr("The file contains no application settings.", "文件中没有应用设置。"));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("Import", "导入")).clicked() {
+                            confirm = true;
+                        }
+                        if ui.button(tr("Cancel", "取消")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if confirm {
+                let import_settings = self.import_settings;
+                self.apply_app_data_import(&ctx, import_settings);
+            } else if cancel {
+                self.pending_app_import = None;
+                self.import_settings = false;
+            }
+        }
+        if self.notice.is_some() || self.transfer_progress.is_some() {
+            egui::Panel::bottom("native-status").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(notice) = &self.notice {
+                        ui.label(notice);
+                        if ui.small_button("×").on_hover_text(tr("Dismiss", "关闭提示")).clicked() {
+                            self.notice = None;
+                        }
+                    }
+                    if let Some(progress) = &self.transfer_progress {
+                        ui.label(format!("{} / {} {}", progress.transferred, progress.total, tr("bytes", "字节")));
+                    }
+                });
+            });
+        }
+
+        self.sync_filer_target();
+        let filer_rect = self.show_docks(ui, frame, &colors, use_zh);
+        self.sync_filer_target();
+        self.poll_sender_runs(&ctx);
+        let (drop_position, dropped_files) = ctx.input_mut(|input| {
+            (
+                input
+                    .pointer
+                    .hover_pos()
+                    .or_else(|| input.pointer.interact_pos()),
+                std::mem::take(&mut input.raw.dropped_files),
+            )
+        });
+        if let (Some(rect), Some(position)) = (filer_rect, drop_position) {
+            if self.filer_accepts_drop() && rect.contains(position) && !dropped_files.is_empty() {
+                let files: Vec<_> = dropped_files
+                    .into_iter()
+                    .map(|file| file.path().to_path_buf())
+                    .filter(|path| path.exists())
+                    .collect();
+                self.upload_filer_sources(files, self.filer_path.clone());
+            }
+        }
+        if let Some((path, is_dir)) = self.ready_drag.take() {
+            if !self.start_file_drag(frame, path.clone(), is_dir) {
+                if let Err(error) = fs_local::remove_drag_staging(&path) {
+                    eprintln!("EdgeTerm: could not remove failed drag staging: {error}");
+                }
+            }
+        }
+
+        self.show_workspace(ui, &palette(self.preferences.theme), use_zh);
+        self.show_terminal_prompt(&ctx, use_zh);
+        self.show_menu_dialog(&ctx, use_zh);
+        if let Some(mut profile) = self.save_session_profile.take() {
+            let modal = egui::Modal::new(egui::Id::unique("native-save-session")).show(&ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.heading(if use_zh { "保存会话" } else { "Save Session" });
+                ui.separator();
+                ui.label(if use_zh { "会话名称" } else { "Session name" });
+                ui.text_edit_singleline(&mut profile.name);
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let save = ui.add_enabled_ui(!profile.name.trim().is_empty(), |ui| {
+                        crate::native_panel_style::primary(ui, if use_zh { "保存" } else { "Save" }, true).clicked()
+                    }).inner;
+                    let cancel = ui.button(if use_zh { "取消" } else { "Cancel" }).clicked();
+                    (save, cancel)
+                }).inner
+            });
+            if modal.inner.0 {
+                profile.id.clear();
+                self.apply_action(NativeSessionAction::Create(profile));
+            } else if !modal.inner.1 && !modal.should_close() {
+                self.save_session_profile = Some(profile);
+            }
+        }
+        if let Some(mut draft) = self.settings_draft.take() {
+            let modal = egui::Modal::new(egui::Id::unique("native-display-settings")).show(&ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 32.0).min(500.0).max(240.0));
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.heading(if use_zh { "显示设置" } else { "Display Settings" });
+                ui.separator();
+                NativeSettingsPanel::show(ui, &mut draft)
+            });
+            if let Some(action) = modal.inner {
+                self.apply_settings_action(action, &ctx);
+            } else if !modal.should_close() {
+                self.settings_draft = Some(draft);
+            }
+        }
+        if let Some(dialog) = &mut self.shortcut_dialog {
+            if let Some(result) = dialog.show(&ctx, use_zh) {
+                self.shortcut_dialog = None;
+                if let Some(bindings) = result {
+                    let mut preferences = self.preferences.clone();
+                    preferences.shortcuts = bindings;
+                    self.apply_settings_action(SettingsAction::Save(preferences), &ctx);
+                }
+            }
+        }
+        if let Some((name, is_dir, size)) = &self.filer_size_result {
+            let modal = egui::Modal::new(egui::Id::unique("native-filer-size")).show(&ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.heading(tr("Calculated size", "计算结果"));
+                ui.separator();
+                ui.label(name);
+                let label = if *is_dir { tr("Folder size", "文件夹大小") } else { tr("File size", "文件大小") };
+                ui.label(format!("{label}: {}", crate::native_filer::format_bytes(*size)));
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    crate::native_panel_style::primary(ui, tr("OK", "确定"), true).clicked()
+                }).inner
+            });
+            if modal.inner || modal.should_close() || (modal.is_top_modal && (prompt_enter || prompt_escape)) {
+                self.filer_size_result = None;
+            }
+        }
+        if let Some((path, is_dir)) = self.confirm_remove.clone() {
+            let modal = egui::Modal::new(egui::Id::unique("native-delete-entry")).show(&ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.heading(if is_dir { tr("Delete Folder", "删除文件夹") } else { tr("Delete File", "删除文件") });
+                ui.separator();
+                ui.label(if use_zh { format!("确定删除 {path}？") } else { format!("Delete {path}?") });
+                ui.weak(if is_dir {
+                    tr("Only an empty folder can be deleted. This cannot be undone.", "只能删除空文件夹。此操作无法撤销。")
+                } else {
+                    tr("The file will be removed. This cannot be undone.", "文件将被删除。此操作无法撤销。")
+                });
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let confirm = ui.add(egui::Button::new(egui::RichText::new(tr("Delete", "删除")).color(egui::Color32::WHITE))
+                        .fill(ui.visuals().error_fg_color)).clicked();
+                    let cancel = ui.button(tr("Cancel", "取消")).clicked();
+                    (confirm, cancel)
+                }).inner
+            });
+            if modal.inner.1 || (modal.is_top_modal && prompt_escape) || modal.should_close() {
+                self.confirm_remove = None;
+            } else if modal.inner.0 || (modal.is_top_modal && prompt_enter) {
+                self.confirm_remove = None;
+                self.run_filer_operation(FilerOperation::Remove(path, is_dir));
+            }
+        }
+        if let Some(confirmation) = self.confirm_download.take() {
+            if self.filer_target.as_deref() == Some(&confirmation.session_id) {
+                let modal = egui::Modal::new(egui::Id::unique("native-filer-download")).show(&ctx, |ui| {
+                    ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.heading(tr("Download", "下载"));
+                    ui.separator();
+                    ui.label(&confirmation.message);
+                    ui.separator();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if confirmation.merge { tr("Merge", "合并") } else { tr("Replace", "替换") };
+                        let confirm = crate::native_panel_style::primary(ui, label, true).clicked();
+                        let cancel = ui.button(tr("Cancel", "取消")).clicked();
+                        (confirm, cancel)
+                    }).inner
+                });
+                if modal.inner.0 || (modal.is_top_modal && prompt_enter) {
+                    self.start_remote_transfer(confirmation.session_id, TransferDirection::Download, confirmation.files);
+                } else if !modal.inner.1 && !(modal.is_top_modal && prompt_escape) && !modal.should_close() {
+                    self.confirm_download = Some(confirmation);
+                }
+            }
+        }
+        if let Some(directory) = self.upload_dialog.clone() {
+            let modal = egui::Modal::new(egui::Id::unique("native-upload")).show(&ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.heading(tr("Upload Files", "上传文件"));
+                ui.separator();
+                ui.label(if use_zh { format!("上传到 {directory}") } else { format!("Upload into {directory}") });
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cancel = ui.button(tr("Cancel", "取消")).clicked();
+                    let folder = ui.button(tr("Choose folders", "选择文件夹")).clicked();
+                    let files = crate::native_panel_style::primary(ui, tr("Choose files", "选择文件"), true).clicked();
+                    (files, folder, cancel)
+                }).inner
+            });
+            let (files_selected, folder_selected, cancel) = modal.inner;
+            let cancelled = cancel || (modal.is_top_modal && prompt_escape) || modal.should_close();
+            if files_selected || folder_selected {
+                self.upload_dialog = None;
+                let dialog = rfd::FileDialog::new();
+                let sources = if folder_selected { dialog.pick_folders() } else { dialog.pick_files() };
+                if let Some(sources) = sources {
+                    self.upload_filer_sources(sources, directory);
+                }
+            } else if cancelled {
+                self.upload_dialog = None;
+            }
+        }
+        if let Some((id, change)) = self.host_key_change.clone() {
+            let modal = egui::Modal::new(egui::Id::unique("native-host-key-change")).show(&ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.heading(tr("Host Key Changed", "主密钥已更改"));
+                ui.separator();
+                ui.label(format!("{}:{} {}", change.host, change.port,
+                    tr("presented a key that differs from the recorded key.", "提供的密钥与已记录的密钥不同。")));
+                ui.label(format!("{} · {} {}", tr("New key", "新密钥"), change.key_type, change.fingerprint));
+                ui.label(format!("{} · {}:{}", tr("Recorded in", "记录于"), change.known_hosts, change.line));
+                let key_family = ["ed25519", "ecdsa", "rsa"].into_iter()
+                    .find(|family| change.key_type.contains(family)).unwrap_or("<type>");
+                ui.weak(tr("Compare the fingerprint with the server before accepting. Acceptance replaces the keys recorded for this host.",
+                    "接受前请与服务器核对指纹。接受将替换此主机已记录的密钥。"));
+                ui.monospace(format!("ssh-keygen -lf /etc/ssh/ssh_host_{key_family}_key.pub"));
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let accept = ui.add(egui::Button::new(egui::RichText::new(tr("Accept New Key", "接受新密钥"))
+                        .color(egui::Color32::WHITE)).fill(ui.visuals().error_fg_color)).clicked();
+                    let cancel = ui.button(tr("Cancel", "取消")).clicked();
+                    (accept, cancel)
+                }).inner
+            });
+            if modal.inner.1 || (modal.is_top_modal && prompt_escape) || modal.should_close() {
+                self.host_key_change = None;
+                self.end_connection(&id, tr("Connection cancelled", "已取消连接").into());
+            } else if modal.inner.0 {
+                match native_services::accept_host_key(change.host, change.port, change.public_key) {
+                    Ok(()) => {
+                        self.host_key_change = None;
+                        self.connect_session(&id);
+                    }
+                    Err(error) => self.notice = Some(format!("{}: {error}", tr("Could not accept host key", "无法接受主机密钥"))),
+                }
+            }
+        }
+        let mut zmodem_decision = None;
+        let mut zmodem_cancel = None;
+        if let Some(offer) = self.zmodem_offer.front() {
+            egui::Window::new("Incoming ZMODEM file")
+                .collapsible(false)
+                .show(&ctx, |ui| {
+                    let session_name = self
+                        .terminals
+                        .get(&offer.id)
+                        .map(|terminal| terminal.info.name.as_str())
+                        .unwrap_or(&offer.id);
+                    ui.label(format!(
+                        "{} wants to send {} ({} bytes)",
+                        session_name, offer.name, offer.size
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Accept and save…").clicked() {
+                            zmodem_decision = Some(true);
+                        }
+                        if ui.button("Skip file").clicked() {
+                            zmodem_decision = Some(false);
+                        }
+                        if ui.button("Cancel transfer").clicked() {
+                            zmodem_cancel = Some(offer.id.clone());
+                        }
+                    });
+                });
+        }
+        if let Some((id, (name, transferred, total))) = self
+            .zmodem_progress
+            .iter()
+            .next()
+            .map(|(id, progress)| (id.clone(), progress.clone()))
+        {
+            let mut cancel = false;
+            egui::Window::new("ZMODEM transfer")
+                .collapsible(false)
+                .show(&ctx, |ui| {
+                    let session_name = self
+                        .terminals
+                        .get(&id)
+                        .map(|terminal| terminal.info.name.as_str())
+                        .unwrap_or(&id);
+                    ui.label(format!(
+                        "{session_name}: {name} — {transferred} / {total} bytes"
+                    ));
+                    if ui.button("Cancel transfer").clicked() {
+                        cancel = true;
+                    }
+                });
+            if cancel {
+                self.cancel_zmodem(&id);
+            }
+        }
+        if let Some(accept) = zmodem_decision {
+            self.resolve_zmodem_offer(accept);
+        }
+        if let Some(id) = zmodem_cancel {
+            self.cancel_zmodem(&id);
+        }
+        self.show_xmodem_progress(&ctx, use_zh);
+        if let Some(prompt) = self.auth_prompts.front().map(|(prompt, _)| prompt.clone()) {
+            if let Some((_, answers)) = self.auth_prompts.front_mut() {
+                let modal_id = egui::Id::unique(("native-auth-prompt", &prompt.id));
+                let modal = egui::Modal::new(modal_id).show(&ctx, |ui| {
+                    ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.heading(if prompt.name.trim().is_empty() { tr("Verification Required", "需要验证") } else { prompt.name.trim() });
+                    ui.label(if use_zh { format!("以 {} 身份登录 {}。", prompt.username, prompt.address) }
+                        else { format!("Signing in to {} as {}.", prompt.address, prompt.username) });
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.55).show(ui, |ui| {
+                        if !prompt.instructions.trim().is_empty() { ui.label(prompt.instructions.trim()); }
+                        for (index, (field, answer)) in prompt.prompts.iter().zip(answers.iter_mut()).enumerate() {
+                            ui.label(if field.prompt.trim().is_empty() { tr("Response", "响应") } else { field.prompt.trim() });
+                            let response = ui.add(egui::TextEdit::singleline(answer).password(!field.echo)
+                                .return_key(None).desired_width(f32::INFINITY));
+                            if index == 0 && !ctx.data(|data| data.get_temp::<bool>(modal_id)).unwrap_or(false) {
+                                ctx.data_mut(|data| data.insert_temp(modal_id, true));
+                                response.request_focus();
+                            }
+                        }
+                    });
+                    ui.weak(tr("EdgeTerm sends these answers for this login only and never stores them.", "回答仅用于此次登录，EdgeTerm 不会保存。"));
+                    ui.separator();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let send = ui.button(tr("Continue", "继续")).clicked();
+                        let cancel = ui.button(tr("Cancel", "取消")).clicked();
+                        (send, cancel)
+                    }).inner
+                });
+                let response = if modal.inner.1 || (modal.is_top_modal && prompt_escape) { Some(None) }
+                    else if modal.inner.0 || (modal.is_top_modal && prompt_enter) { Some(Some(std::mem::take(answers))) }
+                    else { None };
+                if let Some(responses) = response {
+                    ctx.data_mut(|data| data.remove::<bool>(modal_id));
+                    if let Err(error) = self.state.auth_prompts.answer(&prompt.id, responses) {
+                        self.notice = Some(format!("{}: {error}", tr("Could not answer authentication prompt", "无法响应身份验证提示")));
+                    }
+                    self.auth_prompts.pop_front();
+                }
+            }
+        }
+        let mut update_action = None;
+        if self.show_updates {
+            egui::Window::new(tr("Updates", "更新"))
+                .open(&mut self.show_updates)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(420.0)
+                .show(&ctx, |ui| {
+                    update_action = self.update_panel.show(
+                        ui,
+                        native_update::update_capability(),
+                        self.update_check.as_ref(),
+                        self.update_operation,
+                        self.update_error.as_deref(),
+                    );
+                });
+        }
+        if let Some(action) = update_action {
+            self.handle_update_action(action);
+        }
+        if self.close_after_update {
+            self.close_after_update = false;
+            self.quit_confirmed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.show_close_prompt(&ctx, use_zh, close_enter, close_escape);
+        self.save_window_geometry(&ctx);
+        titlebar::resize_edges(&ctx);
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}
+
+impl NativeApp {
+    fn save_window_geometry(&mut self, ctx: &egui::Context) {
+        let viewport = ctx.input(|input| input.viewport().clone());
+        let maximized = viewport.maximized.unwrap_or(false);
+        let dimensions = if maximized {
+            self.pending_window_geometry
+                .or(self.saved_window_geometry)
+                .map(|geometry| (geometry.width, geometry.height))
+        } else {
+            viewport
+                .inner_rect
+                .map(|rect| (rect.width().round() as u32, rect.height().round() as u32))
+        };
+        let Some((width, height)) = dimensions.filter(|(width, height)| *width > 0 && *height > 0)
+        else {
+            return;
+        };
+        let geometry = WindowGeometry {
+            width,
+            height,
+            maximized,
+        };
+        if self.saved_window_geometry == Some(geometry) {
+            self.pending_window_geometry = None;
+            self.window_geometry_changed_at = None;
+            self.window_geometry_pending_since = None;
+            return;
+        }
+        let now = Instant::now();
+        if self.pending_window_geometry != Some(geometry) {
+            self.pending_window_geometry = Some(geometry);
+            self.window_geometry_changed_at = Some(now);
+            self.window_geometry_pending_since.get_or_insert(now);
+        }
+        let settled = self
+            .window_geometry_changed_at
+            .is_some_and(|changed| now.duration_since(changed) >= Duration::from_millis(500));
+        let bounded = self
+            .window_geometry_pending_since
+            .is_some_and(|since| now.duration_since(since) >= Duration::from_secs(2));
+        if settled || bounded {
+            if let Some(geometry) = self.pending_window_geometry.take() {
+                match crate::store::save_window_geometry(geometry) {
+                    Ok(()) => {
+                        self.saved_window_geometry = Some(geometry);
+                        self.window_geometry_pending_since = None;
+                    }
+                    Err(error) => {
+                        self.notice = Some(format!("Could not save window size: {error}"))
+                    }
+                }
+            }
+            self.window_geometry_changed_at = None;
+        }
+    }
+}
+
+impl NativeApp {
+    fn open_profile_by_data(&mut self, profile: SessionProfile, pane_id: String) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (input, channels) = terminal_channel_pair();
+        let config = self.terminal_config();
+        let info = crate::session::make_info(&id, &profile);
+        let is_file_session = matches!(info.kind, crate::model::SessionKind::Ftp | crate::model::SessionKind::Sftp);
+        self.terminals.insert(id.clone(), NativeTerminal {
+            runtime: TerminalRuntime::with_config(input, config.clone()),
+            channels,
+            info,
+            profile,
+            tmux: TmuxWorkspace::default(),
+            interaction: terminal::TerminalInteraction::default(),
+            decoder: None,
+            connection: Connection::Connecting,
+            events: None,
+            files: is_file_session.then(Box::default),
+            status: String::new(),
+            grid_size: (0, 0),
+            config,
+        });
+        self.pane_tabs.entry(pane_id).or_default().push(id.clone());
+        self.terminal_order.push(id.clone());
+        self.activate_session(&id);
+        self.connect_session(&id);
+    }
+
+    fn connect_session(&mut self, id: &str) {
+        let Some(terminal) = self.terminals.get_mut(id) else { return; };
+        let profile = terminal.profile.clone();
+        let encoding = crate::session::encoding::terminal_encoding(&profile);
+        terminal.connection = Connection::Connecting;
+        terminal.status = "Connecting…".into();
+        terminal.grid_size = (0, 0);
+        terminal.decoder = (encoding != encoding_rs::UTF_8).then(|| encoding.new_decoder_without_bom_handling());
+        terminal.tmux.reset();
+        let (events, receiver) = tokio_mpsc::unbounded_channel();
+        terminal.events = Some(receiver);
+        if let Some(files) = &mut terminal.files { **files = ftp_workspace::FtpWorkspace::default(); }
+        let id = id.to_owned();
+        let state = self.state.clone();
+        let sender = self.open_tx.clone();
+        self.runtime.spawn(async move {
+            let result =
+                native_services::open_session_native(events, &state, profile, id.clone()).await;
+            let _ = sender.send(OpenResult { id, result });
+        });
+    }
+}
+
+impl Drop for NativeApp {
+    fn drop(&mut self) {
+        if let Some(geometry) = self.pending_window_geometry.take() {
+            if let Err(error) = crate::store::save_window_geometry(geometry) {
+                eprintln!("EdgeTerm: could not save window size: {error}");
+            }
+        }
+        self.state.remote_edits.stop_all(&self.remote_edit_tx);
+        for drag_id in self.remote_drag_sources.keys().cloned().collect::<Vec<_>>() {
+            crate::native_drag::cancel_remote_file_drag(&drag_id);
+        }
+        self.remote_drag_sources.clear();
+        for id in self.terminals.keys() {
+            let _ = native_services::close_session_native(&self.state, id);
+        }
+    }
+}
+
+pub fn run() -> eframe::Result<()> {
+    crate::remote_edit::clean_leftovers();
+    fs_local::clean_drag_staging();
+    let startup = crate::store::startup_window();
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size(startup.map_or([1200.0, 800.0], |geometry| {
+            [geometry.width as f32, geometry.height as f32]
+        }))
+        .with_min_inner_size([570.0, 330.0])
+        .with_decorations(!titlebar::CUSTOM_CAPTION)
+        .with_maximized(startup.is_some_and(|geometry| geometry.maximized));
+    let viewport = if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../icons/128x128@2x.png")) {
+        viewport.with_icon(icon)
+    } else { viewport };
+    let options = eframe::NativeOptions {
+        viewport,
+        clipboard_shortcuts: false,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "EdgeTerm",
+        options,
+        Box::new(|cc| Ok(Box::new(NativeApp::new(cc)))),
+    )
+}
+
+
+fn join_path(directory: &str, name: &str) -> String {
+    format!(
+        "{}/{}",
+        directory.trim_end_matches('/'),
+        name.trim_start_matches('/')
+    )
+}
+
+fn panel_dock(preferences: &NativePreferences, panel: &str, default: &'static str) -> &'static str {
+    if preferences
+        .panel_docks
+        .left
+        .iter()
+        .any(|dock| dock == panel)
+    {
+        "left"
+    } else if preferences
+        .panel_docks
+        .right
+        .iter()
+        .any(|dock| dock == panel)
+    {
+        "right"
+    } else if preferences
+        .panel_docks
+        .bottom
+        .iter()
+        .any(|dock| dock == panel)
+    {
+        "bottom"
+    } else {
+        default
+    }
+}

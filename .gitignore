@@ -1,13 +1,5 @@
-# Dependencies
-/node_modules/
-
-# Frontend and Tauri build output
-/dist/
-/dist-ssr/
-/coverage/
+# Rust build output
 /src-tauri/target/
-/src-tauri/gen/schemas/
-*.tsbuildinfo
 
 # Release artifacts copied to the repository root
 /EdgeTerm_*_x64-setup.exe

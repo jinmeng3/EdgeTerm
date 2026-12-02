@@ -1,0 +1,1054 @@
+use std::collections::HashMap;
+
+use eframe::egui;
+
+use crate::model::{AuthKind, SerialPortDesc, SessionGroup, SessionKind, SessionProfile};
+use crate::native_panel_style::{self as chrome, Icon, ROW_HEIGHT};
+
+/// Operations the host applies to its session store or connection layer.
+#[derive(Debug, Clone)]
+pub enum NativeSessionAction {
+    Open { profile_id: String },
+    Connect(SessionProfile),
+    CreateAndConnect(SessionProfile),
+    Create(SessionProfile),
+    Update(SessionProfile),
+    Delete { profile_id: String },
+    Duplicate { profile_id: String },
+    SaveGroup(SessionGroup),
+    DeleteGroup { group_id: String },
+    RefreshSerialPorts,
+    ImportOpenSshConfig,
+}
+
+const CATEGORIES: [(&str, SessionKind); 4] = [
+    ("SSH / Telnet", SessionKind::Ssh),
+    ("FTP / SFTP", SessionKind::Ftp),
+    ("Serial", SessionKind::Serial),
+    ("Shell", SessionKind::Local),
+];
+const SESSION_COLORS: [u32; 16] = [0x4ea1f3, 0x3fb950, 0xe3b341, 0xf85149, 0xbc8cff,
+    0x39c5cf, 0xff7b72, 0xa5d6ff, 0xf0883e, 0xdb61a2, 0x7ee787, 0x6e8cff, 0x2db89a,
+    0xf0c36e, 0xe56bce, 0xd2a8ff];
+
+#[derive(Default)]
+pub struct NativeSessionPanel {
+    selected_id: Option<String>,
+    editor: Option<ProfileEditor>,
+    group_editor: Option<SessionGroup>,
+    confirmation: Option<Confirmation>,
+    search: String,
+    expanded: HashMap<egui::Id, bool>,
+}
+
+struct ProfileEditor {
+    draft: SessionProfile,
+    existing: bool,
+}
+
+struct Confirmation {
+    id: String,
+    name: String,
+    group: bool,
+}
+
+impl NativeSessionPanel {
+    pub fn start_new_profile(&mut self) {
+        self.edit_new_profile(new_profile(SessionKind::Local));
+
+    }
+    pub fn start_new_ssh_profile(&mut self) {
+        self.edit_new_profile(new_profile(SessionKind::Ssh));
+    }
+
+    pub(crate) fn edit_new_profile(&mut self, profile: SessionProfile) {
+        self.editor = Some(ProfileEditor { draft: profile, existing: false });
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, profiles: &[SessionProfile], groups: &[SessionGroup],
+        serial_ports: &[SerialPortDesc]) -> Option<NativeSessionAction> {
+        let t = chrome::translator(ui.ctx());
+        let mut action = None;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 1.0);
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                chrome::title(ui, Icon::Server, t("SESSION"), None);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if chrome::action(ui, Icon::Plus, t("New session"), true).clicked() {
+                        self.start_new_profile();
+                    }
+                    if chrome::action(ui, Icon::NewFolder, t("New group"), true).clicked() {
+                        self.group_editor = Some(new_group(SessionKind::Local, None));
+                    }
+                    if chrome::action(ui, Icon::Refresh, t("Refresh serial ports"), true).clicked() {
+                        action = Some(NativeSessionAction::RefreshSerialPorts);
+                    }
+                });
+            });
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                let width = (ui.available_width() - 6.0).max(1.0);
+                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(t("Filter sessions"))
+                    .desired_width(width).min_size(egui::vec2(width, ROW_HEIGHT)));
+            });
+            ui.add_space(4.0);
+            let query = self.search.trim().to_lowercase();
+            let builtin_visible = query.is_empty() || ("local shell".contains(&query) || t("Local Shell").to_lowercase().contains(&query));
+            egui::ScrollArea::vertical().id_salt("native-session-profile-list").auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut matches = 0;
+                    for (title, kind) in CATEGORIES {
+                        let tree = SessionTree::new(kind, groups, profiles, &query);
+                        let show_builtin = kind == SessionKind::Local && builtin_visible;
+                        let count = tree.count(None) + usize::from(show_builtin);
+                        matches += count;
+                        let id = ui.make_persistent_id(("session-category", title));
+                        let open = self.expanded.get(&id).copied().unwrap_or(true) || !query.is_empty();
+                        let response = tree_row(ui, id, 0, t(title), Some(open), None, Some(count), false, 0.0);
+                        self.handle_toggle(ui, &response, open);
+                        response.context_menu(|ui| {
+                            if menu_item(ui, t("New group…")) { self.group_editor = Some(new_group(kind, None)); }
+                            if kind == SessionKind::Ssh {
+                                ui.separator();
+                                if crate::native_titlebar::menu_action(ui, t("Import OpenSSH Config…"), None, true).clicked() {
+                                    action = Some(NativeSessionAction::ImportOpenSshConfig);
+                                    ui.close();
+                                }
+                            }
+                            if menu_item(ui, t("New session…")) { self.start_new_in(kind, None); }
+                        });
+                        if open {
+                            if show_builtin {
+                                let id = ui.make_persistent_id("builtin-local-shell");
+                                let builtin = tree_row(ui, id, 1,
+                                    t("Local Shell"), None, Some(chrome::color(SESSION_COLORS[0])), None, false, 0.0);
+                                if builtin.double_clicked() || row_key(ui, &builtin, egui::Key::Enter) {
+                                    action = Some(NativeSessionAction::Connect(final_profile(new_profile(SessionKind::Local))));
+                                }
+                                builtin.context_menu(|ui| {
+                                    if menu_item(ui, t("Connect")) {
+                                        action = Some(NativeSessionAction::Connect(final_profile(new_profile(SessionKind::Local))));
+                                    }
+                                });
+                            }
+                            self.draw_tree(ui, &tree, None, 1, &mut action);
+                        }
+                    }
+                    if matches == 0 && !query.is_empty() { chrome::empty(ui, t("No sessions match the filter")); }
+                });
+        });
+        self.dialogs(ui.ctx(), profiles, groups, serial_ports).or(action)
+    }
+
+    fn start_new_in(&mut self, kind: SessionKind, group_id: Option<&str>) {
+        let mut draft = new_profile(kind);
+        draft.group_id = group_id.map(str::to_owned);
+        self.edit_new_profile(draft);
+    }
+
+    fn handle_toggle(&mut self, ui: &egui::Ui, row: &egui::Response, open: bool) {
+        if row.clicked() || row_key(ui, row, egui::Key::Enter)
+            || (open && row_key(ui, row, egui::Key::ArrowLeft))
+            || (!open && row_key(ui, row, egui::Key::ArrowRight)) {
+            self.expanded.insert(row.id, !open);
+        }
+    }
+
+    fn draw_tree(&mut self, ui: &mut egui::Ui, tree: &SessionTree<'_>, parent: Option<&str>,
+        depth: usize, action: &mut Option<NativeSessionAction>) {
+        let t = chrome::translator(ui.ctx());
+        for group in tree.children(parent) {
+            let count = tree.count(Some(group.id.as_str()));
+            let id = ui.make_persistent_id(("session-group", &group.id));
+            let open = self.expanded.get(&id).copied().unwrap_or(false) || !tree.query.is_empty();
+            let response = tree_row(ui, id, depth, &group.name, Some(open), None, Some(count), false, 24.0);
+            let options_rect = egui::Rect::from_min_size(
+                egui::pos2(response.rect.right() - 29.0, response.rect.center().y - 12.0),
+                egui::vec2(24.0, 24.0));
+            let options = ui.interact(options_rect, id.with("group-options"), egui::Sense::click());
+            let popup_id = id.with("group-options-menu");
+            let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+            if response.hovered() || options.hovered() || popup_open {
+                if options.hovered() || popup_open {
+                    ui.painter().rect_filled(options_rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                }
+                for offset in [-3.5, 0.0, 3.5] {
+                    ui.painter().circle_filled(options_rect.center() + egui::vec2(offset, 0.0), 1.0,
+                        if options.hovered() || popup_open { ui.visuals().text_color() } else { ui.visuals().weak_text_color() });
+                }
+            }
+            let popup_command = options.clicked().then_some(egui::SetOpenCommand::Bool(!popup_open));
+            let _ = egui::Popup::menu(&options).id(popup_id).open_memory(popup_command)
+                .show(|ui| self.show_group_menu(ui, group, tree, action));
+            if !options.clicked() { self.handle_toggle(ui, &response, open); }
+            response.context_menu(|ui| self.show_group_menu(ui, group, tree, action));
+            if open { self.draw_tree(ui, tree, Some(group.id.as_str()), depth + 1, action); }
+        }
+        for profile in tree.profiles_in(parent) {
+            let id = ui.make_persistent_id(("session-profile", &profile.id));
+            let selected = self.selected_id.as_deref() == Some(profile.id.as_str());
+            let has_actions = !profile.id.is_empty();
+            let response = tree_row(ui, id, depth, &profile.name, None, Some(profile_color(profile)), None, selected,
+                if has_actions { 48.0 } else { 0.0 }).on_hover_text(profile_description(ui.ctx(), profile));
+            if has_actions {
+                match profile_row_actions(ui, &response, id, selected || response.hovered()) {
+                    Some(ProfileRowAction::Edit) => self.editor = Some(ProfileEditor { draft: profile.clone(), existing: true }),
+                    Some(ProfileRowAction::Delete) => self.confirmation = Some(Confirmation {
+                        id: profile.id.clone(), name: profile.name.clone(), group: false,
+                    }),
+                    None => {}
+                }
+            }
+            if response.clicked() || response.secondary_clicked() {
+                self.selected_id = Some(profile.id.clone());
+            }
+            if response.double_clicked() || row_key(ui, &response, egui::Key::Enter) {
+                *action = Some(NativeSessionAction::Open { profile_id: profile.id.clone() });
+            }
+            response.context_menu(|ui| {
+                if menu_item(ui, t("Connect")) {
+                    *action = Some(NativeSessionAction::Open { profile_id: profile.id.clone() });
+                }
+                if menu_item(ui, t("Edit…")) {
+                    self.editor = Some(ProfileEditor { draft: profile.clone(), existing: true });
+                }
+                if menu_item(ui, t("Duplicate")) {
+                    *action = Some(NativeSessionAction::Duplicate { profile_id: profile.id.clone() });
+                }
+                ui.menu_button(t("Move to Group"), |ui| {
+                    let mut group_id = profile.group_id.clone();
+                    let groups = tree.groups.iter().filter(|g| same_group_category(g.kind, profile.kind)).count();
+                    if groups == 0 {
+                        let label = format!("{} (no group)", t(kind_label(profile.kind)));
+                        if crate::native_titlebar::menu_radio(ui, profile.group_id.is_none(), &label).clicked() {
+                            let mut moved = profile.clone();
+                            moved.group_id = None;
+                            *action = Some(NativeSessionAction::Update(moved));
+                            ui.close();
+                        }
+                        let _ = crate::native_titlebar::menu_action(ui, t("No groups yet"), None, false);
+                    } else {
+                        group_picker(ui, ("move-profile", &profile.id), &mut group_id, profile.kind, tree.groups, None);
+                        if group_id != profile.group_id {
+                            let mut moved = profile.clone();
+                            moved.group_id = group_id;
+                            *action = Some(NativeSessionAction::Update(moved));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                if menu_item(ui, t("Delete…")) {
+                    self.confirmation = Some(Confirmation { id: profile.id.clone(), name: profile.name.clone(), group: false });
+                }
+            });
+        }
+    }
+
+    fn show_group_menu(&mut self, ui: &mut egui::Ui, group: &SessionGroup, tree: &SessionTree<'_>,
+        action: &mut Option<NativeSessionAction>) {
+        let t = chrome::translator(ui.ctx());
+        if menu_item(ui, t("New session…")) { self.start_new_in(group.kind, Some(group.id.as_str())); }
+        if menu_item(ui, t("New subgroup…")) {
+            self.group_editor = Some(new_group(group.kind, Some(group.id.as_str())));
+        }
+        ui.separator();
+        if menu_item(ui, t("Rename Group…")) { self.group_editor = Some(group.clone()); }
+        ui.menu_button(t("Move to"), |ui| {
+            let mut parent_id = group.parent_id.clone();
+            group_picker(ui, ("move-group", &group.id), &mut parent_id, group.kind, tree.groups, Some(group.id.as_str()));
+            if parent_id != group.parent_id {
+                let mut moved = group.clone();
+                moved.parent_id = parent_id;
+                *action = Some(NativeSessionAction::SaveGroup(moved));
+                ui.close();
+            }
+        });
+        if menu_item(ui, t("Delete group…")) {
+            self.confirmation = Some(Confirmation { id: group.id.clone(), name: group.name.clone(), group: true });
+        }
+    }
+    fn dialogs(&mut self, ctx: &egui::Context, profiles: &[SessionProfile], groups: &[SessionGroup], serial_ports: &[SerialPortDesc])
+        -> Option<NativeSessionAction> {
+        let t = chrome::translator(ctx);
+        if let Some(confirm) = &self.confirmation {
+            let (title, description) = if confirm.group {
+                (t("Delete Group"), t("This removes its subgroups, sessions and saved commands."))
+            } else {
+                (t("Delete Session"), t("This removes the saved profile, credentials and its saved commands."))
+            };
+            if let Some(delete) = chrome::confirm(ctx, "native-session-delete", title, &confirm.name, description) {
+                let confirm = self.confirmation.take()?;
+                if delete {
+                    if confirm.group { return Some(NativeSessionAction::DeleteGroup { group_id: confirm.id }); }
+                    self.selected_id = None;
+                    return Some(NativeSessionAction::Delete { profile_id: confirm.id });
+                }
+            }
+        }
+        if let Some(mut group) = self.group_editor.take() {
+            let popup = egui::Modal::new(egui::Id::unique("native-session-group-editor")).show(ctx, |ui| {
+                ui.set_width(460.0);
+                let creating = group.id.is_empty();
+                ui.heading(if creating { t("New Group") } else { t("Edit Group") });
+                ui.add_space(8.0);
+                ui.label(t("Group name"));
+                let field = ui.add(egui::TextEdit::singleline(&mut group.name).hint_text(t("Name")).desired_width(f32::INFINITY));
+                ui.horizontal(|ui| {
+                    ui.label(t("Session type"));
+                    let old_kind = group.kind;
+                    ui.add_enabled_ui(creating, |ui| kind_picker(ui, "group-kind", &mut group.kind, CATEGORIES.map(|(_, kind)| kind)));
+                    if old_kind != group.kind { group.parent_id = None; }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t("Parent group"));
+                    group_picker(ui, "group-parent", &mut group.parent_id, group.kind, groups, Some(group.id.as_str()));
+                });
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let valid = !group.name.trim().is_empty();
+                    let save = chrome::primary(ui, t("Save"), valid).clicked()
+                        || (valid && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    let choice = if save { Some(true) } else if ui.button(t("Cancel")).clicked() { Some(false) } else { None };
+                    ui.weak(t("Enter to confirm · Esc to cancel"));
+                    choice
+                }).inner
+            });
+            match popup.inner.or_else(|| popup.should_close().then_some(false)) {
+                Some(true) => {
+                    group.name = group.name.trim().to_owned();
+                    return Some(NativeSessionAction::SaveGroup(group));
+                }
+                Some(false) => {}
+                None => self.group_editor = Some(group),
+            }
+        }
+        if let Some(mut editor) = self.editor.take() {
+            let popup = egui::Modal::new(egui::Id::unique("native-session-profile-editor")).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 32.0).clamp(260.0, 560.0));
+                let mut choice = ProfileDialogChoice::Continue;
+                let kind_text = t(kind_label(editor.draft.kind));
+                let subtitle = match editor.draft.host.as_deref().map(str::trim) {
+                    Some(host) if !host.is_empty() => format!("{kind_text} · {host}"),
+                    _ => format!("{} · {}", kind_text, t("No host yet")),
+                };
+                let badge_color = profile_color(&editor.draft);
+                let badge_icon = match editor.draft.kind {
+                    SessionKind::Ftp | SessionKind::Sftp => Icon::Folder,
+                    SessionKind::Serial => Icon::Target,
+                    _ => Icon::Server,
+                };
+                ui.horizontal(|ui| {
+                    let (badge, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+                    ui.painter().rect_filled(badge, 9.0, badge_color.linear_multiply(0.16));
+                    ui.painter().rect_stroke(badge, 9.0,
+                        egui::Stroke::new(1.0, badge_color.linear_multiply(0.34)), egui::StrokeKind::Inside);
+                    chrome::draw_icon(ui, badge.center(), badge_icon, badge_color);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        let title = if editor.existing { t("Edit Session") } else { t("New Session") };
+                        ui.add(egui::Label::new(egui::RichText::new(title).size(14.0).strong()).selectable(false));
+                        ui.add(egui::Label::new(egui::RichText::new(subtitle).monospace().size(11.0).weak()).selectable(false));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if chrome::action(ui, Icon::Close, t("Close"), true).clicked() {
+                            choice = ProfileDialogChoice::Cancel;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let max_height = (ctx.content_rect().height() - 180.0).clamp(80.0, 650.0);
+                egui::ScrollArea::vertical().id_salt("session-editor-fields").max_height(max_height)
+                    .show(ui, |ui| edit_profile(ui, &mut editor.draft, profiles, groups, serial_ports));
+                ui.separator();
+                let draft = &editor.draft;
+                let error = validation_error(draft);
+                if let Some(error) = error { ui.colored_label(ui.visuals().error_fg_color, t(error)); }
+                ui.horizontal(|ui| {
+                    if draft.kind == SessionKind::Serial
+                        && chrome::action(ui, Icon::Refresh, t("Refresh serial ports"), true).clicked() {
+                        choice = ProfileDialogChoice::RefreshPorts;
+                    }
+                    ui.weak(t("Enter to confirm · Esc to cancel"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !editor.existing && ui.add_enabled(error.is_none() && valid_connection(draft), egui::Button::new(t("Connect")))
+                            .on_disabled_hover_text(t("Enter the host or serial port to connect")).clicked() {
+                            choice = ProfileDialogChoice::Connect;
+                        }
+                        if ui.add_enabled(error.is_none(), egui::Button::new(t("Save"))).clicked() {
+                            choice = ProfileDialogChoice::Save;
+                        }
+                        if ui.button(t("Cancel")).clicked() { choice = ProfileDialogChoice::Cancel; }
+                    });
+                });
+                choice
+            });
+            match popup.inner {
+                ProfileDialogChoice::Save if editor.existing => return Some(NativeSessionAction::Update(final_profile(editor.draft))),
+                ProfileDialogChoice::Save => return Some(NativeSessionAction::Create(final_profile(editor.draft))),
+                ProfileDialogChoice::Connect => return Some(NativeSessionAction::CreateAndConnect(final_profile(editor.draft))),
+                ProfileDialogChoice::RefreshPorts => {
+                    self.editor = Some(editor);
+                    return Some(NativeSessionAction::RefreshSerialPorts);
+                }
+                ProfileDialogChoice::Continue if !popup.should_close() => self.editor = Some(editor),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProfileDialogChoice { Continue, Cancel, Save, Connect, RefreshPorts }
+
+struct SessionTree<'a> {
+    kind: SessionKind,
+    groups: &'a [SessionGroup],
+    profiles: &'a [SessionProfile],
+    query: &'a str,
+}
+
+impl<'a> SessionTree<'a> {
+    fn new(kind: SessionKind, groups: &'a [SessionGroup], profiles: &'a [SessionProfile], query: &'a str) -> Self {
+        Self { kind, groups, profiles, query }
+    }
+
+    fn parent(&self, id: Option<&'a str>) -> Option<&'a str> {
+        id.filter(|id| self.groups.iter().any(|g| g.id == *id && same_group_category(g.kind, self.kind)))
+    }
+
+    fn children<'b>(&'b self, parent: Option<&'b str>) -> Vec<&'a SessionGroup> {
+        let mut children: Vec<_> = self.groups.iter().filter(|g| same_group_category(g.kind, self.kind)
+            && self.parent(g.parent_id.as_deref()) == parent).collect();
+        children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        children
+    }
+
+    fn profiles_in<'b>(&'b self, group: Option<&'b str>) -> Vec<&'a SessionProfile> {
+        let mut profiles: Vec<_> = self.profiles.iter().filter(|p| same_group_category(p.kind, self.kind)
+            && self.parent(p.group_id.as_deref()) == group
+            && (self.matches(&p.name) || p.host.as_deref().is_some_and(|host| self.matches(host))
+                || p.port_name.as_deref().is_some_and(|port| self.matches(port)))).collect();
+        profiles.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        profiles
+    }
+
+    fn matches(&self, text: &str) -> bool { self.query.is_empty() || text.to_lowercase().contains(self.query) }
+
+    fn count(&self, parent: Option<&str>) -> usize {
+        self.profiles_in(parent).len() + self.children(parent).iter().map(|group| self.count(Some(group.id.as_str()))).sum::<usize>()
+    }
+}
+
+fn tree_row(ui: &mut egui::Ui, id: egui::Id, depth: usize, text: &str, open: Option<bool>,
+    color: Option<egui::Color32>, count: Option<usize>, selected: bool, action_width: f32) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::hover());
+    let row = ui.interact(rect, id, egui::Sense::click());
+    chrome::row_background(ui, &row, rect.shrink2(egui::vec2(3.0, 0.0)), selected);
+    let foreground = if selected { ui.visuals().selection.stroke.color }
+        else if open.is_some() { ui.visuals().weak_text_color() }
+        else { ui.visuals().text_color() };
+    let muted = if selected { foreground } else { ui.visuals().weak_text_color() };
+    let left = rect.left() + 12.0 + depth as f32 * 14.0;
+    let y = rect.center().y;
+    let mut text_left = left;
+    if let Some(open) = open {
+        let caret: [(f32, f32); 3] = if open { [(-3.5, -1.5), (0.0, 2.0), (3.5, -1.5)] }
+            else { [(-1.5, -3.5), (2.0, 0.0), (-1.5, 3.5)] };
+        ui.painter().add(egui::Shape::line(caret.into_iter().map(|(x, dy)| egui::pos2(left + x, y + dy)).collect(), egui::Stroke::new(1.3, muted)));
+        text_left += 11.0;
+        if depth > 0 {
+            chrome::draw_icon(ui, egui::pos2(text_left + 7.0, y), Icon::Folder, muted);
+            text_left += 18.0;
+        }
+    } else if let Some(color) = color {
+        let marker = egui::Rect::from_center_size(egui::pos2(left + 4.0, y), egui::vec2(8.0, 8.0));
+        ui.painter().rect_filled(marker, 3.0, color);
+        text_left += 16.0;
+    }
+    let right = rect.right() - 11.0;
+    let end = if count.is_some() { right - 27.0 - action_width } else { right - action_width };
+    let text_rect = egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(end, rect.bottom()));
+    if depth == 0 && open.is_some() {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).strong().color(foreground))
+                    .selectable(false).halign(egui::Align::Min));
+            });
+    } else {
+        chrome::row_text(ui, text_rect, text, if depth == 0 { 12.0 } else { 12.5 }, foreground, false);
+    }
+    if let Some(count) = count {
+        chrome::row_text(ui, egui::Rect::from_min_max(egui::pos2(end, rect.top()), egui::pos2(right - action_width, rect.bottom())),
+            &count.to_string(), 11.0, muted, true);
+    }
+    row
+}
+#[derive(Clone, Copy)]
+enum ProfileRowAction { Edit, Delete }
+
+fn profile_row_actions(ui: &mut egui::Ui, row: &egui::Response, id: egui::Id, visible: bool) -> Option<ProfileRowAction> {
+    let right = row.rect.right() - 5.0;
+    let top = row.rect.center().y - 12.0;
+    let mut clicked = None;
+    for (index, icon, label, action) in [
+        (0, Icon::Edit, "Edit", ProfileRowAction::Edit),
+        (1, Icon::Close, "Delete", ProfileRowAction::Delete),
+    ] {
+        if !visible { continue; }
+        let rect = egui::Rect::from_min_size(egui::pos2(right - (2 - index) as f32 * 24.0, top), egui::vec2(24.0, 24.0));
+        let response = ui.interact(rect, id.with(("profile-action", index)), egui::Sense::click());
+        let foreground = if response.hovered() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+        if response.hovered() { ui.painter().rect_filled(rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill); }
+        chrome::draw_icon(ui, rect.center(), icon, foreground);
+        if response.clicked() { clicked = Some(action); }
+        let _ = response.on_hover_text(chrome::tr(ui.ctx(), label));
+    }
+    clicked
+}
+
+
+fn row_key(ui: &egui::Ui, row: &egui::Response, key: egui::Key) -> bool {
+    row.has_focus() && ui.input(|i| i.key_pressed(key))
+}
+
+fn menu_item(ui: &mut egui::Ui, title: &str) -> bool {
+    let clicked = crate::native_titlebar::menu_action(ui, title, None, true).clicked();
+    if clicked { ui.close(); }
+    clicked
+}
+
+fn profile_color(profile: &SessionProfile) -> egui::Color32 {
+    profile.color.as_deref().and_then(chrome::hex_color).unwrap_or_else(|| {
+        let seed = if profile.id.is_empty() { &profile.name } else { &profile.id };
+        let hash = seed.encode_utf16().fold(0u32, |hash, unit| hash.wrapping_mul(31).wrapping_add(u32::from(unit)));
+        chrome::color(SESSION_COLORS[hash as usize % SESSION_COLORS.len()])
+    })
+}
+
+fn profile_description(ctx: &egui::Context, profile: &SessionProfile) -> String {
+    match profile.kind {
+        SessionKind::Local => profile.shell.as_deref().unwrap_or(chrome::tr(ctx, "Default shell")).to_owned(),
+        SessionKind::Serial => {
+            let port = profile.port_name.as_deref().unwrap_or(chrome::tr(ctx, "Serial"));
+            let baud = profile.baud_rate.unwrap_or(115_200);
+            if chrome::is_chinese(ctx) { format!("{port} · {baud} 波特") } else { format!("{} · {} baud", port, baud) }
+        },
+        kind => format!("{} · {}:{}", chrome::tr(ctx, kind_label(kind)), profile.host.as_deref().unwrap_or(""), profile.port.unwrap_or(default_port(kind))),
+    }
+}
+
+fn new_group(kind: SessionKind, parent: Option<&str>) -> SessionGroup {
+    SessionGroup { id: String::new(), name: String::new(), kind, parent_id: parent.map(str::to_owned) }
+}
+
+fn popup_select(ui: &mut egui::Ui, id: impl egui::AsIdSalt, selected: &str, add_options: impl FnOnce(&mut egui::Ui)) {
+    let response = ui.add_sized([208.0, 28.0], egui::Button::new(selected));
+    let popup_id = response.id.with(id);
+    egui::Popup::from_toggle_button_response(&response).id(popup_id).show(|ui| {
+        ui.set_min_width(208.0);
+        ui.set_max_width(208.0);
+        add_options(ui);
+    });
+}
+
+fn kind_picker<const N: usize>(ui: &mut egui::Ui, id: impl egui::AsIdSalt, kind: &mut SessionKind, kinds: [SessionKind; N]) {
+    let selected = chrome::tr(ui.ctx(), kind_label(*kind));
+    popup_select(ui, id, selected, |ui| {
+        for choice in kinds {
+            let label = chrome::tr(ui.ctx(), kind_label(choice));
+            if crate::native_titlebar::menu_radio(ui, *kind == choice, label).clicked() { *kind = choice; }
+        }
+    });
+}
+
+fn session_color_picker(ui: &mut egui::Ui, profile: &mut SessionProfile) {
+    let selected = profile.color.as_deref().and_then(|value| u32::from_str_radix(value.trim_start_matches('#'), 16).ok());
+    let size = 18.0;
+    let gap = 6.0;
+    for row in 0..2 {
+        ui.horizontal(|ui| {
+            for index in row * 8..((row + 1) * 8).min(SESSION_COLORS.len()) {
+                let rgb = SESSION_COLORS[index];
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+                ui.painter().circle_filled(rect.center(), size * 0.5, chrome::color(rgb));
+                if selected == Some(rgb) {
+                    ui.painter().circle_stroke(rect.center(), size * 0.5 + 1.5,
+                        egui::Stroke::new(1.5, ui.visuals().selection.bg_fill));
+                } else if response.hovered() {
+                    ui.painter().circle_stroke(rect.center(), size * 0.5 + 1.5,
+                        egui::Stroke::new(1.0, ui.visuals().widgets.hovered.fg_stroke.color));
+                }
+                if response.clicked() {
+                    profile.color = (selected != Some(rgb)).then(|| format!("#{rgb:06x}"));
+                }
+                ui.add_space(gap);
+            }
+        });
+        ui.add_space(4.0);
+    }
+}
+
+fn group_picker(ui: &mut egui::Ui, id: impl egui::AsIdSalt, parent: &mut Option<String>, kind: SessionKind,
+    groups: &[SessionGroup], exclude: Option<&str>) -> bool {
+    let mut changed = false;
+    let selected = parent.as_deref().and_then(|id| groups.iter().find(|g| g.id == id)).map_or(chrome::tr(ui.ctx(), "No group"), |g| g.name.as_str());
+    let mut options = Vec::new();
+    for group in groups.iter().filter(|g| same_group_category(g.kind, kind)) {
+        let mut ancestor = Some(group);
+        let mut names = Vec::new();
+        while let Some(node) = ancestor {
+            if exclude == Some(node.id.as_str()) || names.len() == groups.len() { break; }
+            names.push(node.name.as_str());
+            ancestor = node.parent_id.as_deref().and_then(|id| groups.iter().find(|g| g.id == id));
+        }
+        if ancestor.is_some() { continue; }
+        names.reverse();
+        options.push((group, names.join(" / ")));
+    }
+    popup_select(ui, id, selected, |ui| {
+        let no_group = chrome::tr(ui.ctx(), "No group");
+        if crate::native_titlebar::menu_radio(ui, parent.is_none(), no_group).clicked() { changed = parent.take().is_some(); }
+        for (group, label) in &options {
+            if crate::native_titlebar::menu_radio(ui, parent.as_deref() == Some(group.id.as_str()), label).clicked()
+                && parent.as_deref() != Some(group.id.as_str()) {
+                *parent = Some(group.id.clone());
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+
+
+
+
+
+
+
+fn validation_error(profile: &SessionProfile) -> Option<&'static str> {
+    if profile.locale.as_deref().is_some_and(|locale| {
+        let locale = locale.trim();
+        !locale.is_empty() && (!locale.as_bytes()[0].is_ascii_alphabetic()
+            || !locale.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.@-".contains(&c)))
+    }) { return Some("Enter a locale name such as en_US.UTF-8 or C.UTF-8."); }
+    if profile.kind == SessionKind::Serial && profile.baud_rate == Some(0) {
+        return Some("Enter a positive baud rate.");
+    }
+    None
+}
+
+fn valid_connection(profile: &SessionProfile) -> bool {
+    let present = |text: &Option<String>| text.as_deref().is_some_and(|text| !text.trim().is_empty());
+    match profile.kind {
+        SessionKind::Local => true,
+        SessionKind::Serial => present(&profile.port_name),
+        _ => present(&profile.host),
+    }
+}
+
+fn final_profile(mut profile: SessionProfile) -> SessionProfile {
+    profile.name = profile.name.trim().to_owned();
+    if profile.name.is_empty() {
+        profile.name = match profile.kind {
+            SessionKind::Local => "Local Shell".to_owned(),
+            SessionKind::Serial => profile.port_name.clone().unwrap_or_else(|| "Serial".to_owned()),
+            kind => profile.host.clone().unwrap_or_else(|| kind_label(kind).to_owned()),
+        };
+    }
+    profile
+}
+
+
+fn edit_profile(
+    ui: &mut egui::Ui,
+    profile: &mut SessionProfile,
+    profiles: &[SessionProfile],
+    groups: &[SessionGroup],
+    serial_ports: &[SerialPortDesc],
+) {
+    let t = chrome::translator(ui.ctx());
+    card(ui, |ui| {
+        card_header(ui, t("Session"), t("Identity and protocol"));
+        field(ui, "Protocol", |ui| kind_tiles(ui, &mut profile.kind));
+        ui.columns(2, |columns| {
+            columns[0].add(egui::Label::new(egui::RichText::new(t("Name")).size(11.0).weak()).selectable(false));
+            columns[0].add_space(5.0);
+            columns[0].add(egui::TextEdit::singleline(&mut profile.name)
+                .hint_text(t("Automatic")).desired_width(f32::INFINITY));
+            columns[0].add_space(4.0);
+            columns[1].add(egui::Label::new(egui::RichText::new(t("Color")).size(11.0).weak()).selectable(false));
+            columns[1].add_space(5.0);
+            session_color_picker(&mut columns[1], profile);
+            columns[1].add_space(4.0);
+        });
+        field(ui, "Group", |ui| {
+            group_picker(ui, "profile-group", &mut profile.group_id, profile.kind, groups, None);
+        });
+    });
+
+    ui.add_space(14.0);
+    match profile.kind {
+        SessionKind::Local => {
+            card(ui, |ui| {
+                card_header(ui, t("Shell"), t("Command and directory"));
+                field(ui, "Shell command", |ui| optional_text_inline(ui, &mut profile.shell));
+                field(ui, "Working directory", |ui| optional_text_inline(ui, &mut profile.cwd));
+            });
+        }
+        SessionKind::Serial => {
+            card(ui, |ui| {
+                card_header(ui, t("Serial connection"), t("Device and data format"));
+                field(ui, "Detected port", |ui| {
+                    let selected = profile.port_name.as_deref().unwrap_or(t("Choose a port")).to_owned();
+                    egui::ComboBox::from_id_salt("native-serial-port").width(ui.available_width().min(300.0))
+                        .selected_text(selected).show_ui(ui, |ui| {
+                            for port in serial_ports {
+                                let label = format!("{} ({})", port.port_name, port.port_type);
+                                let selected = profile.port_name.as_deref() == Some(port.port_name.as_str());
+                                if crate::native_titlebar::menu_radio(ui, selected, &label).clicked() {
+                                    profile.port_name = Some(port.port_name.clone());
+                                }
+                            }
+                        });
+                });
+                two_col(ui,
+                    |ui| field(ui, "Baud rate", |ui| number_field(ui, &mut profile.baud_rate, 115_200)),
+                    |ui| field(ui, "Data bits", |ui| number_bits(ui, &mut profile.data_bits, 8)));
+                two_col(ui,
+                    |ui| field(ui, "Stop bits", |ui| number_bits(ui, &mut profile.stop_bits, 1)),
+                    |ui| field(ui, "Parity", |ui| {
+                        let selected = match profile.parity.as_deref().unwrap_or("none") {
+                            "odd" => "Odd (O)", "even" => "Even (E)", _ => "None (N)",
+                        };
+                        egui::ComboBox::from_id_salt("native-serial-parity").width(208.0)
+                            .selected_text(t(selected)).show_ui(ui, |ui| {
+                                for (key, text) in [("none", "None (N)"), ("odd", "Odd (O)"), ("even", "Even (E)")] {
+                                    let label = t(text);
+                                    if crate::native_titlebar::menu_radio(ui, profile.parity.as_deref().unwrap_or("none") == key, label).clicked() {
+                                        profile.parity = Some(key.to_owned());
+                                    }
+                                }
+                            });
+                    }));
+                field(ui, "Flow control", |ui| {
+                    let selected = match profile.flow_control.as_deref().unwrap_or("none") {
+                        "software" => "XON/XOFF (software)", "hardware" => "RTS/CTS (hardware)", _ => "None",
+                    };
+                    egui::ComboBox::from_id_salt("native-serial-flow-control").width(208.0)
+                        .selected_text(t(selected)).show_ui(ui, |ui| {
+                            for (key, text) in [("none", "None"), ("software", "XON/XOFF (software)"), ("hardware", "RTS/CTS (hardware)")] {
+                                let label = t(text);
+                                if crate::native_titlebar::menu_radio(ui, profile.flow_control.as_deref().unwrap_or("none") == key, label).clicked() {
+                                    profile.flow_control = Some(key.to_owned());
+                                }
+                            }
+                        });
+                });
+            });
+        }
+        SessionKind::Ssh | SessionKind::Sftp | SessionKind::Ftp | SessionKind::Telnet => {
+            let remote = matches!(profile.kind, SessionKind::Ssh | SessionKind::Telnet);
+            card(ui, |ui| {
+                card_header(ui, t(match profile.kind {
+                    SessionKind::Ssh => "SSH connection",
+                    SessionKind::Sftp => "SFTP connection",
+                    SessionKind::Ftp => "FTP connection",
+                    _ => "Telnet connection",
+                }), t("Server and authentication"));
+                if remote || matches!(profile.kind, SessionKind::Ftp | SessionKind::Sftp) {
+                    field(ui, "Protocol", |ui| protocol_tabs(ui, profile));
+                }
+                two_col(ui,
+                    |ui| field(ui, "Host", |ui| optional_text_inline(ui, &mut profile.host)),
+                    |ui| field(ui, "Port", |ui| number_field_port(ui, &mut profile.port, default_port(profile.kind))));
+                two_col(ui,
+                    |ui| field(ui, "Username", |ui| optional_text_inline(ui, &mut profile.username)),
+                    |ui| field(ui, "Authentication", |ui| {
+                        let selected = t(auth_label(profile.auth.unwrap_or_default())).to_owned();
+                        popup_select(ui, "native-session-auth", &selected, |ui| {
+                            for auth in [AuthKind::Password, AuthKind::PublicKey, AuthKind::Agent] {
+                                let label = t(auth_label(auth));
+                                if crate::native_titlebar::menu_radio(ui, profile.auth.unwrap_or_default() == auth, label).clicked() {
+                                    profile.auth = Some(auth);
+                                }
+                            }
+                        });
+                    }));
+                match profile.auth.unwrap_or_default() {
+                    AuthKind::Password => field(ui, "Password", |ui| optional_secret_inline(ui, &mut profile.password)),
+                    AuthKind::PublicKey => {
+                        field(ui, "Private key file", |ui| optional_text_inline(ui, &mut profile.private_key_path));
+                        field(ui, "Key passphrase", |ui| optional_secret_inline(ui, &mut profile.passphrase));
+                    }
+                    AuthKind::Agent => {}
+                }
+                if remote { field(ui, "Jump host", |ui| jump_picker_inline(ui, profile, profiles)); }
+            });
+        }
+    }
+
+    ui.add_space(14.0);
+    card(ui, |ui| {
+        card_header(ui, t("Terminal options"), t("Encoding and recording"));
+        two_col(ui,
+            |ui| field(ui, "Encoding", |ui| optional_text_inline(ui, &mut profile.encoding)),
+            |ui| field(ui, "Locale (LANG)", |ui| optional_text_inline(ui, &mut profile.locale)));
+        field(ui, "Backspace", |ui| {
+            let selected = match profile.backspace.as_deref() {
+                Some("controlH") => t("Ctrl-H"), _ => t("Delete (^?)"),
+            };
+            egui::ComboBox::from_id_salt("native-session-backspace").width(208.0)
+                .selected_text(selected).show_ui(ui, |ui| {
+                    let delete = t("Delete (^?)");
+                    if crate::native_titlebar::menu_radio(ui, profile.backspace.is_none(), delete).clicked() {
+                        profile.backspace = None;
+                    }
+                    let ctrl_h = t("Ctrl-H");
+                    if crate::native_titlebar::menu_radio(ui, profile.backspace.as_deref() == Some("controlH"), ctrl_h).clicked() {
+                        profile.backspace = Some("controlH".to_owned());
+                    }
+                });
+        });
+        ui.checkbox(&mut profile.record, t("Record session output"));
+        if profile.record {
+            field(ui, "Recording folder", |ui| optional_text_inline(ui, &mut profile.record_dir));
+        }
+    });
+}
+
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let fill = ui.visuals().faint_bg_color;
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+        .corner_radius(10)
+        .inner_margin(egui::Margin { left: 14, right: 14, top: 13, bottom: 14 })
+        .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 30.0;
+            add(ui);
+        });
+}
+
+fn card_header(ui: &mut egui::Ui, title: &str, meta: &str) {
+    ui.horizontal(|ui| {
+        ui.add(egui::Label::new(egui::RichText::new(title).size(12.0).strong()).selectable(false));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !meta.is_empty() {
+                ui.add(egui::Label::new(egui::RichText::new(meta).size(10.0).weak()).selectable(false));
+            }
+        });
+    });
+    ui.add_space(11.0);
+}
+
+fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add(egui::Label::new(egui::RichText::new(chrome::tr(ui.ctx(), label)).size(11.0).weak()).selectable(false));
+    ui.add_space(5.0);
+    add(ui);
+    ui.add_space(4.0);
+}
+
+fn two_col(ui: &mut egui::Ui, left: impl FnOnce(&mut egui::Ui), right: impl FnOnce(&mut egui::Ui)) {
+    let gap = 12.0;
+    let width = ((ui.available_width() - gap) * 0.5).max(60.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(egui::vec2(width, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT), left);
+        ui.add_space(gap);
+        ui.allocate_ui_with_layout(egui::vec2(width, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT), right);
+    });
+}
+
+fn optional_text_inline(ui: &mut egui::Ui, value: &mut Option<String>) {
+    let mut text = value.take().unwrap_or_default();
+    if ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY)).changed() || !text.is_empty() {
+        *value = (!text.is_empty()).then_some(text);
+    }
+}
+
+fn optional_secret_inline(ui: &mut egui::Ui, value: &mut Option<String>) {
+    let mut text = value.take().unwrap_or_default();
+    if ui.add(egui::TextEdit::singleline(&mut text).password(true).desired_width(f32::INFINITY)).changed() || !text.is_empty() {
+        *value = Some(text);
+    }
+}
+
+fn number_field(ui: &mut egui::Ui, value: &mut Option<u32>, default: u32) {
+    let mut number = (*value).unwrap_or(default);
+    if ui.add(egui::DragValue::new(&mut number).range(1..=u32::MAX)).changed() {
+        *value = Some(number);
+    }
+}
+
+fn number_bits(ui: &mut egui::Ui, value: &mut Option<u8>, default: u8) {
+    let mut number = (*value).unwrap_or(default);
+    if ui.add(egui::DragValue::new(&mut number).range(1..=32)).changed() {
+        *value = Some(number);
+    }
+}
+
+fn number_field_port(ui: &mut egui::Ui, value: &mut Option<u16>, default: u16) {
+    let mut port = (*value).unwrap_or(default);
+    if ui.add(egui::DragValue::new(&mut port).range(1..=u16::MAX)).changed() {
+        *value = Some(port);
+    }
+}
+
+fn jump_picker_inline(ui: &mut egui::Ui, profile: &mut SessionProfile, profiles: &[SessionProfile]) {
+    let selected = profile.jump_profile_id.as_deref().map(|id| {
+        profiles.iter().find(|p| p.id == id).map_or(chrome::tr(ui.ctx(), "Missing profile").to_owned(), |p| p.name.clone())
+    }).unwrap_or_else(|| chrome::tr(ui.ctx(), "Direct connection").to_owned());
+    egui::ComboBox::from_id_salt("native-session-jump-host").width(ui.available_width().min(320.0))
+        .selected_text(selected).show_ui(ui, |ui| {
+            let direct = chrome::tr(ui.ctx(), "Direct connection");
+            if crate::native_titlebar::menu_radio(ui, profile.jump_profile_id.is_none(), direct).clicked() {
+                profile.jump_profile_id = None;
+            }
+            for other in profiles.iter().filter(|p| p.id != profile.id) {
+                let selected = profile.jump_profile_id.as_deref() == Some(other.id.as_str());
+                if crate::native_titlebar::menu_radio(ui, selected, &other.name).clicked() {
+                    profile.jump_profile_id = Some(other.id.clone());
+                }
+            }
+        });
+}
+
+fn protocol_tabs(ui: &mut egui::Ui, profile: &mut SessionProfile) {
+    let choices = if matches!(profile.kind, SessionKind::Ftp | SessionKind::Sftp) {
+        [(SessionKind::Sftp, "SFTP (over SSH)"), (SessionKind::Ftp, "FTP")]
+    } else {
+        [(SessionKind::Ssh, "SSH"), (SessionKind::Telnet, "Telnet")]
+    };
+    let gap = 8.0;
+    let width = ((ui.available_width() - gap) * 0.5).max(60.0);
+    ui.horizontal(|ui| {
+        for (index, (kind, label)) in choices.into_iter().enumerate() {
+            if index > 0 { ui.add_space(gap); }
+            let selected = profile.kind == kind;
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
+            let hovered = response.hovered();
+            let fill = if selected { ui.visuals().selection.bg_fill.gamma_multiply(0.22) }
+                else if hovered { ui.visuals().widgets.hovered.weak_bg_fill }
+                else { ui.visuals().extreme_bg_color };
+            let border = if selected { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.inactive.bg_stroke.color };
+            ui.painter().rect(rect, 5.0, fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER,
+                chrome::tr(ui.ctx(), label), egui::FontId::proportional(11.0), ui.visuals().text_color());
+            if response.clicked() && !selected {
+                let old_default = default_port(profile.kind);
+                if profile.port == Some(old_default) {
+                    profile.port = Some(default_port(kind));
+                }
+                profile.kind = kind;
+            }
+        }
+    });
+}
+
+fn kind_tiles(ui: &mut egui::Ui, kind: &mut SessionKind) {
+    let gap = 8.0;
+    let width = ((ui.available_width() - gap * 3.0) * 0.25).max(60.0);
+    let subtitle = |category: SessionKind| match category {
+        SessionKind::Ssh => "Remote shell",
+        SessionKind::Ftp => "File transfer",
+        SessionKind::Serial => "Device port",
+        _ => "Local shell",
+    };
+    ui.horizontal(|ui| {
+        for (index, (title, category)) in CATEGORIES.into_iter().enumerate() {
+            if index > 0 { ui.add_space(gap); }
+            let selected = same_group_category(*kind, category);
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 56.0), egui::Sense::click());
+            let hovered = response.hovered();
+            let fill = if selected { ui.visuals().selection.bg_fill.gamma_multiply(0.20) }
+                else if hovered { ui.visuals().widgets.hovered.weak_bg_fill }
+                else { ui.visuals().extreme_bg_color };
+            let border = if selected { ui.visuals().selection.bg_fill }
+                else if hovered { ui.visuals().widgets.hovered.fg_stroke.color }
+                else { ui.visuals().widgets.inactive.bg_stroke.color };
+            ui.painter().rect(rect, 6.0, fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+            ui.painter().text(rect.center() - egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER,
+                chrome::tr(ui.ctx(), title), egui::FontId::proportional(11.0), ui.visuals().text_color());
+            ui.painter().text(rect.center() + egui::vec2(0.0, 10.0), egui::Align2::CENTER_CENTER,
+                chrome::tr(ui.ctx(), subtitle(category)), egui::FontId::proportional(9.0), ui.visuals().weak_text_color());
+            if response.clicked() && !selected { *kind = category; }
+        }
+    });
+}
+
+fn same_group_category(a: SessionKind, b: SessionKind) -> bool {
+    fn category(kind: SessionKind) -> SessionKind {
+        match kind {
+            SessionKind::Sftp => SessionKind::Ftp,
+            SessionKind::Telnet => SessionKind::Ssh,
+            other => other,
+        }
+    }
+    category(a) == category(b)
+}
+
+fn new_profile(kind: SessionKind) -> SessionProfile {
+    SessionProfile {
+        id: String::new(),
+        name: String::new(),
+        kind,
+        color: None,
+        group_id: None,
+        encoding: None,
+        locale: None,
+        backspace: None,
+        record: false,
+        record_dir: None,
+        shell: None,
+        cwd: None,
+        host: None,
+        port: None,
+        username: None,
+        auth: None,
+        password: None,
+        private_key_path: None,
+        passphrase: None,
+        jump_profile_id: None,
+        port_name: None,
+        baud_rate: None,
+        data_bits: None,
+        stop_bits: None,
+        parity: None,
+        flow_control: None,
+    }
+}
+
+fn default_port(kind: SessionKind) -> u16 {
+    match kind {
+        SessionKind::Ssh | SessionKind::Sftp => 22,
+        SessionKind::Ftp => 21,
+        SessionKind::Telnet => 23,
+        SessionKind::Local | SessionKind::Serial => 1,
+    }
+}
+
+fn kind_label(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Local => "Local",
+        SessionKind::Ssh => "SSH",
+        SessionKind::Ftp => "FTP",
+        SessionKind::Sftp => "SFTP",
+        SessionKind::Telnet => "Telnet",
+        SessionKind::Serial => "Serial",
+    }
+}
+
+fn auth_label(auth: AuthKind) -> &'static str {
+    match auth {
+        AuthKind::Password => "Password",
+        AuthKind::PublicKey => "Public key",
+        AuthKind::Agent => "SSH agent",
+    }
+}

@@ -23,13 +23,12 @@
 
 use std::time::{Duration, Instant};
 
-use tauri::AppHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::recording::Recorder;
-use super::{emit_state, reject_unsupported, OutputPump, SessionCommand};
+use super::{emit_state, reject_unsupported, OutputPump, SessionCommand, SessionEventSender};
 use crate::error::{AppError, Result};
 use crate::model::{SessionKind, SessionProfile};
 
@@ -683,7 +682,7 @@ pub async fn connect(profile: &SessionProfile) -> Result<TcpStream> {
 /// Runs the session on a connected socket. `recorder` is the session's
 /// recording, when the profile asked for one.
 pub fn spawn(
-    app: AppHandle,
+    events: SessionEventSender,
     id: String,
     stream: TcpStream,
     port: u16,
@@ -691,20 +690,20 @@ pub fn spawn(
     recorder: Option<Recorder>,
     mut login: Option<AutoLogin>,
 ) {
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let (mut reader, mut writer) = stream.into_split();
-        let mut pump = OutputPump::new(app.clone(), id.clone(), recorder);
+        let mut pump = OutputPump::new(events.clone(), id.clone(), recorder);
         let mut telnet = Telnet::new(80, 24);
         let mut buf = vec![0u8; 16 * 1024];
         // Set when the frontend asked for the close; see `emit_state`.
         let mut close_requested = false;
 
-        emit_state(&app, &id, "connected", None);
+        emit_state(&events, &id, "connected", None);
 
         if port == DEFAULT_PORT {
             let opening = telnet.opening();
             if writer.write_all(&opening).await.is_err() {
-                emit_state(&app, &id, "closed", None);
+                emit_state(&events, &id, "closed", None);
                 return;
             }
         }
@@ -791,7 +790,7 @@ pub fn spawn(
         pump.flush();
         let _ = writer.shutdown().await;
         if !close_requested {
-            emit_state(&app, &id, "closed", None);
+            emit_state(&events, &id, "closed", None);
         }
     });
 }

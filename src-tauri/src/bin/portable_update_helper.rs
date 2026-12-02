@@ -32,7 +32,12 @@ fn show_error(message: &str) {
     let title = wide(OsStr::new("EdgeTerm Update"));
     let message = wide(OsStr::new(message));
     unsafe {
-        MessageBoxW(ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(
+            ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 
@@ -43,7 +48,16 @@ fn restore(target: &Path, backup: &Path) -> bool {
     }
     let target = wide(target.as_os_str());
     let backup = wide(backup.as_os_str());
-    unsafe { ReplaceFileW(target.as_ptr(), backup.as_ptr(), ptr::null(), 0, ptr::null_mut(), ptr::null_mut()) != 0 }
+    unsafe {
+        ReplaceFileW(
+            target.as_ptr(),
+            backup.as_ptr(),
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ) != 0
+    }
 }
 
 #[cfg(windows)]
@@ -51,7 +65,16 @@ fn replace(target: &Path, staged: &Path, backup: &Path) -> bool {
     let target = wide(target.as_os_str());
     let staged = wide(staged.as_os_str());
     let backup = wide(backup.as_os_str());
-    unsafe { ReplaceFileW(target.as_ptr(), staged.as_ptr(), backup.as_ptr(), 0, ptr::null_mut(), ptr::null_mut()) != 0 }
+    unsafe {
+        ReplaceFileW(
+            target.as_ptr(),
+            staged.as_ptr(),
+            backup.as_ptr(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ) != 0
+    }
 }
 
 #[cfg(windows)]
@@ -60,7 +83,10 @@ fn run() -> Result<(), String> {
     if args.len() != 4 {
         return Err("Invalid update helper arguments.".into());
     }
-    let pid: u32 = args[0].to_string_lossy().parse().map_err(|_| "Invalid parent process ID.")?;
+    let pid: u32 = args[0]
+        .to_string_lossy()
+        .parse()
+        .map_err(|_| "Invalid parent process ID.")?;
     let target = PathBuf::from(&args[1]);
     let staged = PathBuf::from(&args[2]);
     let staging_dir = PathBuf::from(&args[3]);
@@ -128,9 +154,7 @@ fn run() -> Result<(), String> {
 fn schedule_self_delete() -> Result<(), String> {
     let path = std::env::current_exe().map_err(|error| error.to_string())?;
     let path = wide(path.as_os_str());
-    let scheduled = unsafe {
-        MoveFileExW(path.as_ptr(), ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT)
-    };
+    let scheduled = unsafe { MoveFileExW(path.as_ptr(), ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
     if scheduled == 0 {
         Err("Windows could not schedule the temporary update helper for deletion.".into())
     } else {
@@ -149,4 +173,3 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {}
-

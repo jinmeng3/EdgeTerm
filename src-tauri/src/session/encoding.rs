@@ -1,9 +1,7 @@
 //! The character encoding of a terminal session's byte stream.
 //!
-//! xterm.js reads UTF-8. A server or device that talks GBK, Big5 or another
-//! legacy encoding needs converting in both directions: its output is decoded
-//! in the frontend (`encodings.ts`, after the ZMODEM / XMODEM sentries have
-//! seen the raw bytes), and the keyboard input going back is encoded here,
+//! Legacy encodings are converted in both directions: server output is decoded
+//! before `egui_xterm` receives it, and keyboard input going back is encoded
 //! through `SessionManager::write_text`. Binary writes are never converted.
 
 use encoding_rs::{EncoderResult, Encoding, UTF_16BE, UTF_16LE, UTF_8};
@@ -15,10 +13,9 @@ pub fn terminal_encoding(profile: &SessionProfile) -> &'static Encoding {
     resolve(profile.encoding.as_deref().unwrap_or_default())
 }
 
-/// Resolves a WHATWG encoding label (`gbk`, `Big5`, `shift_jis`, …) the way
-/// the frontend's `TextDecoder` does, so both directions agree. An unknown
-/// label and UTF-16, which cannot carry a terminal's control bytes, mean
-/// UTF-8: a hand-edited or imported profile never disables the terminal.
+/// Resolves a WHATWG encoding label (`gbk`, `Big5`, `shift_jis`, …). Unknown
+/// labels and UTF-16, which cannot carry terminal control bytes, fall back to
+/// UTF-8 so a hand-edited or imported profile never disables the terminal.
 pub fn resolve(label: &str) -> &'static Encoding {
     match Encoding::for_label_no_replacement(label.trim().as_bytes()) {
         Some(encoding) if encoding != UTF_16LE && encoding != UTF_16BE => encoding,

@@ -13,17 +13,15 @@ use std::time::{Duration, SystemTime};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher as _};
 use parking_lot::Mutex;
 use serde::Serialize;
-use tauri::async_runtime::JoinHandle;
-use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::commands::AppState;
 use crate::error::{err, AppError, Result};
+use crate::native_services::AppState;
 use crate::session::transfer::{safe_local_child, CancelFlag};
-use crate::session::{SftpRequest, TransferProgress};
-
-pub const EVENT_REMOTE_EDIT: &str = "remote-edit:state";
+use crate::session::SftpRequest;
 
 /// Marks a leftover copy that still holds changes which never reached the
 /// server, so `clean_leftovers` leaves it for the user.
@@ -85,7 +83,11 @@ pub fn clean_leftovers() {
 /// Ends a watch for good. A copy whose every save reached the server is
 /// deleted along with its folder; one with unsent changes is kept and
 /// flagged, and reported so the user knows where it is.
-fn discard(app: &AppHandle, key: &(String, String), watched: Watched) {
+fn discard(
+    events: &mpsc::UnboundedSender<RemoteEditEvent>,
+    key: &(String, String),
+    watched: Watched,
+) {
     watched.task.abort();
     let Some(dir) = watched.local.parent() else {
         return;
@@ -97,19 +99,16 @@ fn discard(app: &AppHandle, key: &(String, String), watched: Watched) {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let _ = app.emit(
-            EVENT_REMOTE_EDIT,
-            RemoteEditEvent {
-                session_id: key.0.clone(),
-                remote_path: key.1.clone(),
-                name,
-                status: "kept",
-                message: Some(format!(
-                    "changes never reached the server; the local copy is kept at {}",
-                    watched.local.display()
-                )),
-            },
-        );
+        let _ = events.send(RemoteEditEvent {
+            session_id: key.0.clone(),
+            remote_path: key.1.clone(),
+            name,
+            status: "kept",
+            message: Some(format!(
+                "changes never reached the server; the local copy is kept at {}",
+                watched.local.display()
+            )),
+        });
     } else if let Err(error) = std::fs::remove_dir_all(dir) {
         eprintln!("EdgeTerm: could not remove {}: {error}", dir.display());
     }
@@ -148,7 +147,9 @@ impl RemoteEdits {
     /// goes out until the user saves.
     pub fn watch(
         &self,
-        app: AppHandle,
+        runtime: Handle,
+        state: Arc<AppState>,
+        events: mpsc::UnboundedSender<RemoteEditEvent>,
         session_id: String,
         local: PathBuf,
         remote: String,
@@ -180,8 +181,9 @@ impl RemoteEdits {
 
         let key = (session_id.clone(), remote.clone());
         let dirty = Arc::new(AtomicBool::new(false));
-        let task = tauri::async_runtime::spawn(watch_loop(
-            app,
+        let task = runtime.spawn(watch_loop(
+            state,
+            events,
             session_id,
             local.clone(),
             remote,
@@ -207,7 +209,7 @@ impl RemoteEdits {
     /// when the tab is closed for good; a plain disconnect keeps them, so a
     /// save made while offline is sent once the tab reconnects (reconnects
     /// reuse the session id).
-    pub fn stop_session(&self, app: &AppHandle, session_id: &str) {
+    pub fn stop_session(&self, events: &mpsc::UnboundedSender<RemoteEditEvent>, session_id: &str) {
         let stopped: Vec<_> = {
             let mut watchers = self.watchers.lock();
             let keys: Vec<_> = watchers
@@ -220,15 +222,15 @@ impl RemoteEdits {
                 .collect()
         };
         for (key, watched) in stopped {
-            discard(app, &key, watched);
+            discard(events, &key, watched);
         }
     }
 
     /// Stops everything and removes the synced copies; for application exit.
-    pub fn stop_all(&self, app: &AppHandle) {
+    pub fn stop_all(&self, events: &mpsc::UnboundedSender<RemoteEditEvent>) {
         let stopped: Vec<_> = self.watchers.lock().drain().collect();
         for (key, watched) in stopped {
-            discard(app, &key, watched);
+            discard(events, &key, watched);
         }
     }
 }
@@ -242,25 +244,23 @@ fn snapshot(path: &Path) -> Option<(SystemTime, u64)> {
 }
 
 async fn watch_loop(
-    app: AppHandle,
+    state: Arc<AppState>,
+    events: mpsc::UnboundedSender<RemoteEditEvent>,
     session_id: String,
     local: PathBuf,
     remote: String,
-    mut events: mpsc::UnboundedReceiver<()>,
+    mut notifications: mpsc::UnboundedReceiver<()>,
     dirty: Arc<AtomicBool>,
 ) {
     let name = remote.rsplit('/').next().unwrap_or(&remote).to_string();
     let emit = |status: &'static str, message: Option<String>| {
-        let _ = app.emit(
-            EVENT_REMOTE_EDIT,
-            RemoteEditEvent {
-                session_id: session_id.clone(),
-                remote_path: remote.clone(),
-                name: name.clone(),
-                status,
-                message,
-            },
-        );
+        let _ = events.send(RemoteEditEvent {
+            session_id: session_id.clone(),
+            remote_path: remote.clone(),
+            name: name.clone(),
+            status,
+            message,
+        });
     };
 
     let mut baseline = snapshot(&local);
@@ -278,13 +278,13 @@ async fn watch_loop(
         // Sleep until the next notification. A None means the watcher was
         // dropped, i.e. this watch has been stopped.
         let notified = if is_unsent() {
-            match timeout(retry_delay, events.recv()).await {
+            match timeout(retry_delay, notifications.recv()).await {
                 Ok(Some(())) => true,
                 Ok(None) => return,
                 Err(_) => false,
             }
         } else {
-            match events.recv().await {
+            match notifications.recv().await {
                 Some(()) => true,
                 None => return,
             }
@@ -292,7 +292,7 @@ async fn watch_loop(
         if notified {
             // Let the rest of the save's burst arrive before looking at the file.
             loop {
-                match timeout(DEBOUNCE, events.recv()).await {
+                match timeout(DEBOUNCE, notifications.recv()).await {
                     Ok(Some(())) => continue,
                     Ok(None) => return,
                     Err(_) => break,
@@ -309,7 +309,7 @@ async fn watch_loop(
         unsent(true);
 
         emit("uploading", None);
-        let state = app.state::<AppState>();
+        let (progress, _progress_rx) = mpsc::unbounded_channel();
         let outcome = state
             .sessions
             .sftp(
@@ -317,7 +317,7 @@ async fn watch_loop(
                 SftpRequest::Upload {
                     local: local.to_string_lossy().into_owned(),
                     remote: remote.clone(),
-                    progress: Channel::<TransferProgress>::new(|_| Ok(())),
+                    progress,
                     // A sync runs until it is done; nobody can cancel it.
                     cancel: CancelFlag::default(),
                 },

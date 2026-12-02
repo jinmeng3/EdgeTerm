@@ -15,7 +15,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tauri::ipc::Channel;
 
 use super::{join_remote, TransferProgress};
 use crate::error::{AppError, Result};
@@ -114,7 +113,9 @@ impl LocalDownloadTemp {
                 Err(error) => return Err(error.into()),
             }
         }
-        Err(AppError::new("could not create a unique local download file"))
+        Err(AppError::new(
+            "could not create a unique local download file",
+        ))
     }
 
     /// Replaces the destination only after the staged file has been flushed.
@@ -272,13 +273,13 @@ pub fn plan_local_upload(local_root: &Path, remote_root: &str) -> Result<UploadP
 /// most one update every 50 ms while copying, and the final byte count at
 /// the end.
 pub struct ProgressReporter<'a> {
-    channel: &'a Channel<TransferProgress>,
+    channel: &'a super::TransferProgressSender,
     total: u64,
     last_report: Instant,
 }
 
 impl<'a> ProgressReporter<'a> {
-    pub fn begin(channel: &'a Channel<TransferProgress>, total: u64) -> Self {
+    pub fn begin(channel: &'a super::TransferProgressSender, total: u64) -> Self {
         let _ = channel.send(TransferProgress {
             transferred: 0,
             total,
@@ -501,7 +502,6 @@ mod tests {
         assert!(!temporary.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
-
 
     #[test]
     fn upload_plan_mirrors_the_local_tree_onto_the_remote_root() {

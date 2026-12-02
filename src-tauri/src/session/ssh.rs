@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +18,6 @@ use russh::{
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use russh_sftp::protocol::{OpenFlags, StatusCode};
-use tauri::AppHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, mpsc::UnboundedReceiver};
 use tokio::task::JoinSet;
@@ -30,8 +29,8 @@ use super::transfer::{
     CancelFlag, LocalDownloadTemp, ProgressReporter,
 };
 use super::{
-    emit_state, join_remote, locale, sort_entries, OutputPump, SessionCommand, SftpRequest,
-    SftpResponse, TransferProgress,
+    emit_state, join_remote, locale, sort_entries, OutputPump, SessionCommand, SessionEventSender,
+    SftpRequest, SftpResponse, TransferProgress, TransferProgressSender,
 };
 use crate::error::{AppError, Result};
 use crate::model::{
@@ -389,7 +388,7 @@ impl Drop for SessionTransport {
     fn drop(&mut self) {
         let handle = self.handle.clone();
         let hops = self.hops.take();
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             let _ = handle
                 .disconnect(russh::Disconnect::ByApplication, "", "en")
                 .await;
@@ -1084,24 +1083,24 @@ async fn connect_agent() -> Result<DynamicAgentClient> {
 /// commands coming back from it. `recorder` is the session's recording,
 /// when the profile asked for one; it is fed here and closed with the task.
 pub fn spawn(
-    app: AppHandle,
+    events: SessionEventSender,
     id: String,
     conn: SshConnection,
     mut rx: UnboundedReceiver<SessionCommand>,
     recorder: Option<Recorder>,
 ) {
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let SshConnection { transport, channel } = conn;
         // Keep the transport and jump hosts alive until this session ends.
         let handle = transport.handle.clone();
         let (mut reader, writer) = channel.split();
-        let mut pump = OutputPump::new(app.clone(), id.clone(), recorder);
+        let mut pump = OutputPump::new(events.clone(), id.clone(), recorder);
         let mut sftp: Option<Arc<SftpSession>> = None;
         let mut exit_status: Option<u32> = None;
         // Set when the frontend asked for the close; see `emit_state`.
         let mut close_requested = false;
 
-        emit_state(&app, &id, "connected", None);
+        emit_state(&events, &id, "connected", None);
 
         loop {
             tokio::select! {
@@ -1137,7 +1136,7 @@ pub fn spawn(
                                 Ok(session) => {
                                     // Run off the session loop so a large transfer
                                     // never stalls terminal output.
-                                    tauri::async_runtime::spawn(async move {
+                                    tokio::spawn(async move {
                                         let _ = reply.send(run_sftp(session, request).await);
                                     });
                                 }
@@ -1151,7 +1150,7 @@ pub fn spawn(
                             // the shell channel is neither written to nor
                             // held up.
                             let handle = handle.clone();
-                            tauri::async_runtime::spawn(async move {
+                            tokio::spawn(async move {
                                 let _ = reply.send(remote_cwd(handle).await);
                             });
                         }
@@ -1170,7 +1169,7 @@ pub fn spawn(
         pump.flush();
         if !close_requested {
             emit_state(
-                &app,
+                &events,
                 &id,
                 "closed",
                 exit_status.map(|c| format!("exit status {c}")),
@@ -1189,12 +1188,12 @@ pub fn spawn(
 /// after the manager has the command handle, so the file pane's first request
 /// cannot race the insertion (see `emit_state`).
 pub fn spawn_sftp(
-    app: AppHandle,
+    events: SessionEventSender,
     id: String,
     conn: SftpConnection,
     mut rx: UnboundedReceiver<SessionCommand>,
 ) {
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let SftpConnection { transport } = conn;
         let handle = transport.handle.clone();
         let mut sftp: Option<Arc<SftpSession>> = None;
@@ -1210,7 +1209,7 @@ pub fn spawn_sftp(
                                 Ok(session) => {
                                     // Run off the session loop so a large
                                     // transfer never stalls the next request.
-                                    tauri::async_runtime::spawn(async move {
+                                    tokio::spawn(async move {
                                         let _ = reply.send(run_sftp(session, request).await);
                                     });
                                 }
@@ -1238,7 +1237,7 @@ pub fn spawn_sftp(
         }
 
         if !close_requested {
-            emit_state(&app, &id, "closed", None);
+            emit_state(&events, &id, "closed", None);
         }
         // Close this session's connection and its jump hosts.
         drop(handle);
@@ -1349,9 +1348,6 @@ async fn ensure_sftp(
 async fn run_sftp(sftp: Arc<SftpSession>, request: SftpRequest) -> Result<SftpResponse> {
     match request {
         SftpRequest::Home => Ok(SftpResponse::Path(sftp.canonicalize(".").await?)),
-        SftpRequest::Canonicalize { path } => {
-            Ok(SftpResponse::Path(sftp.canonicalize(path).await?))
-        }
         SftpRequest::List { path } => {
             let base = match sftp.canonicalize(path.clone()).await {
                 Ok(p) => p,
@@ -1379,9 +1375,9 @@ async fn run_sftp(sftp: Arc<SftpSession>, request: SftpRequest) -> Result<SftpRe
                 entries,
             }))
         }
-        SftpRequest::DirectorySizes { path } => Ok(SftpResponse::DirectorySizes(
-            recursive_directory_sizes(&sftp, &path).await?,
-        )),
+        SftpRequest::DirectorySizes { path } => {
+            Ok(SftpResponse::DirectorySizes(directory_sizes(&sftp, path).await?))
+        }
         SftpRequest::Mkdir { path } => {
             sftp.create_dir(path).await?;
             Ok(SftpResponse::Done)
@@ -1449,56 +1445,41 @@ async fn run_sftp(sftp: Arc<SftpSession>, request: SftpRequest) -> Result<SftpRe
     }
 }
 
-/// Sums file metadata below one remote directory without reading file contents.
-/// Directory symlinks are skipped so links cannot lead outside the tree or loop.
-async fn recursive_directory_sizes(
-    sftp: &SftpSession,
-    root: &str,
-) -> Result<std::collections::HashMap<String, u64>> {
-    let mut pending = vec![(root.to_owned(), false)];
-    let mut direct_sizes = std::collections::HashMap::new();
-    let mut children_by_directory = std::collections::HashMap::<String, Vec<String>>::new();
-    let mut sizes = std::collections::HashMap::<String, u64>::new();
-
-    while let Some((directory, visited)) = pending.pop() {
-        if visited {
-            let mut size: u64 = direct_sizes.remove(&directory).unwrap_or_default();
-            if let Some(children) = children_by_directory.remove(&directory) {
-                for child in children {
-                    size = size.saturating_add(sizes.get(&child).copied().unwrap_or_default());
-                }
-            }
-            sizes.insert(directory, size);
-            continue;
-        }
-
-        pending.push((directory.clone(), true));
-        let mut direct_size = 0_u64;
-        let mut child_directories = Vec::new();
-
-        for entry in sftp.read_dir(directory.clone()).await? {
+async fn directory_sizes(sftp: &SftpSession, root: String) -> Result<HashMap<String, u64>> {
+    if !sftp.symlink_metadata(root.as_str()).await?.is_dir() {
+        return Err(AppError::new("Size calculation requires a directory"));
+    }
+    // Each parent precedes its children, so a reverse pass can sum the entire tree.
+    let mut directories = vec![(root, None::<usize>, 0_u64)];
+    let mut index = 0;
+    while index < directories.len() {
+        let mut size = 0_u64;
+        for entry in sftp.read_dir(directories[index].0.as_str()).await? {
             let name = entry.file_name();
-            if name == "." || name == ".." {
+            if matches!(name.as_str(), "." | "..") || name.contains('/') {
                 continue;
             }
-
             let metadata = entry.metadata();
             if metadata.is_symlink() {
                 continue;
             }
-
             if entry.file_type().is_dir() {
-                child_directories.push(join_remote(&directory, &name));
+                let child = join_remote(&directories[index].0, &name);
+                directories.push((child, Some(index), 0));
             } else {
-                direct_size = direct_size.saturating_add(metadata.size.unwrap_or(0));
+                size = size.saturating_add(metadata.size.unwrap_or(0));
             }
         }
-
-        direct_sizes.insert(directory.clone(), direct_size);
-        children_by_directory.insert(directory, child_directories.clone());
-        pending.extend(child_directories.into_iter().map(|child| (child, false)));
+        directories[index].2 = size;
+        index += 1;
     }
-
+    let mut sizes = HashMap::with_capacity(directories.len());
+    while let Some((path, parent, size)) = directories.pop() {
+        if let Some(parent) = parent {
+            directories[parent].2 = directories[parent].2.saturating_add(size);
+        }
+        sizes.insert(path, size);
+    }
     Ok(sizes)
 }
 
@@ -1506,7 +1487,7 @@ async fn download_file(
     sftp: &SftpSession,
     remote: &str,
     local: &str,
-    progress: &tauri::ipc::Channel<TransferProgress>,
+    progress: &TransferProgressSender,
     cancel: &CancelFlag,
 ) -> Result<()> {
     let total = sftp.metadata(remote).await?.size.unwrap_or(0);
@@ -1533,7 +1514,7 @@ async fn download_directory(
     sftp: &SftpSession,
     remote: &str,
     local: &str,
-    progress: &tauri::ipc::Channel<TransferProgress>,
+    progress: &TransferProgressSender,
     cancel: &CancelFlag,
 ) -> Result<()> {
     let local_root = PathBuf::from(local);
@@ -1894,7 +1875,7 @@ async fn upload_file(
     sftp: &SftpSession,
     local: &str,
     remote: &str,
-    progress: &tauri::ipc::Channel<TransferProgress>,
+    progress: &TransferProgressSender,
     cancel: &CancelFlag,
 ) -> Result<()> {
     let metadata = tokio::fs::metadata(local).await?;
@@ -1920,7 +1901,7 @@ async fn upload_directory(
     sftp: &SftpSession,
     local: &str,
     remote: &str,
-    progress: &tauri::ipc::Channel<TransferProgress>,
+    progress: &TransferProgressSender,
     cancel: &CancelFlag,
 ) -> Result<()> {
     let local_root = PathBuf::from(local);
@@ -2191,11 +2172,7 @@ where
     }
 }
 
-fn report_transfer_progress(
-    progress: &tauri::ipc::Channel<TransferProgress>,
-    transferred: u64,
-    total: u64,
-) {
+fn report_transfer_progress(progress: &TransferProgressSender, transferred: u64, total: u64) {
     let _ = progress.send(TransferProgress { transferred, total });
 }
 
@@ -2216,11 +2193,11 @@ mod tests {
 
     use super::{
         auth_failure, authenticate, client_config, connect, connect_sftp, copy_in_chunks,
-        ensure_sftp, handshake_failure, open_shell, replace_host_key,
-        run_sftp, saved_answer, validate_local_file_target, verify_host_key, AuthPrompter,
-        CancelFlag, Client, ConnectOutcome, Handle, HandshakeError, Hops, Prompt,
-        SessionTransport, SftpConnectOutcome, SftpRequest, SftpResponse, LEGACY_CIPHERS,
-        LEGACY_KEX, LEGACY_MACS, SAVED_PASSWORD_REJECTED, TRANSFER_CHUNK_SIZE,
+        ensure_sftp, handshake_failure, open_shell, replace_host_key, run_sftp, saved_answer,
+        validate_local_file_target, verify_host_key, AuthPrompter, CancelFlag, Client,
+        ConnectOutcome, Handle, HandshakeError, Hops, Prompt, SessionTransport, SftpConnectOutcome,
+        SftpRequest, SftpResponse, LEGACY_CIPHERS, LEGACY_KEX, LEGACY_MACS,
+        SAVED_PASSWORD_REJECTED, TRANSFER_CHUNK_SIZE,
     };
     use crate::model::{AuthKind, AuthPromptField, SessionKind, SessionProfile};
     use crate::session::auth::CannedAnswers;
@@ -2238,6 +2215,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
 
     const HOST: &str = "192.0.2.10";
     const ED25519_A: &str =
@@ -2445,19 +2423,23 @@ mod tests {
         // progress interval of copying has landed, and cancels the rest.
         let local = home.join("partial.bin");
         let cancel = CancelFlag::default();
+        let (progress, mut progress_rx) = mpsc::unbounded_channel();
         let reports = Arc::new(Mutex::new(0_u32));
-        let progress = {
-            let cancel = cancel.clone();
-            let reports = reports.clone();
-            tauri::ipc::Channel::new(move |_| {
-                let mut reports = reports.lock();
-                *reports += 1;
-                if *reports == 2 {
-                    cancel.cancel();
+        let observed = reports.clone();
+        let cancel_after_reports = cancel.clone();
+        let progress_monitor = tokio::spawn(async move {
+            while progress_rx.recv().await.is_some() {
+                let count = {
+                    let mut reports = observed.lock();
+                    *reports += 1;
+                    *reports
+                };
+                if count == 2 {
+                    cancel_after_reports.cancel();
+                    break;
                 }
-                Ok(())
-            })
-        };
+            }
+        });
         let outcome = run_sftp(
             session,
             SftpRequest::Download {
@@ -2468,6 +2450,7 @@ mod tests {
             },
         )
         .await;
+        progress_monitor.await.expect("progress monitor");
         drop(sftp);
 
         let error = outcome.expect_err("the download stops").to_string();
@@ -2574,8 +2557,8 @@ mod tests {
             std::env::temp_dir().join(format!("edgeterm-sftp-directory-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let error = validate_local_file_target(&dir)
-            .expect_err("a download must not replace a directory");
+        let error =
+            validate_local_file_target(&dir).expect_err("a download must not replace a directory");
 
         assert!(error
             .to_string()
