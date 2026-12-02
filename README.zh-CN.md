@@ -16,7 +16,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-小巧、快速的终端 / SSH / Telnet / SFTP / FTP / 串口客户端，基于 **Rust + Tauri**，安装包约 4–5 MB。
+小巧、快速的终端 / SSH / Telnet / SFTP / FTP / 串口客户端，基于 **Rust、egui 和 egui_xterm**。
 
 > [!TIP]
 > <a href="https://github.com/miskin-lee/serialX"><img src="https://raw.githubusercontent.com/miskin-lee/serialX/main/assets/icons/png/serialx-64.png" alt="serialX" width="20" height="20" align="top"></a> 做嵌入式开发、需要用串口调试设备？推荐使用同一作者的 **[serialX](https://github.com/miskin-lee/serialX)**，一款专为串口调试打造的工作台。
@@ -32,7 +32,7 @@
 - **易读的输出**：时间戳与行号栏，IP、URL、日志级别、HTTP 方法、路径、容量等语义着色。
 - **分栏与标签**：向右 / 向下分栏，标签可在分栏间拖动，后台标签的运行 / 完成状态一眼可见。
 - **tmux 集成**：在本地或 SSH 会话运行 `tmux -CC`，以原生标签和分栏显示 tmux 窗口，支持回滚、查找、调整尺寸和分离 / 重新挂接。
-- **Filer**：通过 SFTP、FTP 或本地磁盘浏览文件，支持与桌面之间双向拖拽，可按名称、大小或修改时间排序。
+- **Filer**：通过 SFTP、FTP 或本地磁盘浏览文件；Windows、macOS 和 Linux/X11 支持与桌面双向拖放。Linux/Wayland 可用 Upload 选择文件或文件夹上传，也可用 Download 下载文件或文件夹；该平台暂不支持系统文件拖放。可按名称、大小或修改时间排序。
 - **Sender**：保存常用命令和多行脚本，发送到当前会话或全部会话，可定时重复。
 - **终端内文件传输**：ZMODEM（`rz` / `sz`）与 XMODEM。
 - **日常细节**：主题、字体、光标样式，自定义编码与 locale，会话录制，选中即复制，多行粘贴提醒，快捷键可改，全部设置可导出 / 导入。
@@ -49,8 +49,8 @@
 
 - 未做 macOS 公证和 Windows Authenticode 签名，首次打开时系统可能会提示风险。
 - 便携版的数据都存在 `EdgeTerm.exe` 旁的 `data` 文件夹里；换机器后保存的密码不会带过去。
-- `.rpm` 需要 WebKitGTK 4.1（Fedora 有），较老的发行版请用 AppImage。
-- 安装版会自动更新（**Help → Check for Updates…**），便携版只提示有新版本。
+- Linux 安装包需要对应的原生桌面库。
+- 可通过 **File → Check for Updates…** 检查更新。Windows x64 便携版可在应用内安装签名更新；其他安装包会打开 Releases 页面供手动下载。
 
 ## 快速上手
 

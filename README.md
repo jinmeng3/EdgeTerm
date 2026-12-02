@@ -16,7 +16,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A small, fast terminal, SSH, Telnet, SFTP, FTP and serial client built with **Rust + Tauri**. Installers are about 4–5 MB.
+A small, fast terminal, SSH, Telnet, SFTP, FTP and serial client built with **Rust, egui and egui_xterm**.
 
 > [!TIP]
 > <a href="https://github.com/miskin-lee/serialX"><img src="https://raw.githubusercontent.com/miskin-lee/serialX/main/assets/icons/png/serialx-64.png" alt="serialX" width="20" height="20" align="top"></a> Doing embedded work and debugging devices over a serial port? Try **[serialX](https://github.com/miskin-lee/serialX)** from the same author, a workspace built for serial debugging.
@@ -32,7 +32,7 @@ A small, fast terminal, SSH, Telnet, SFTP, FTP and serial client built with **Ru
 - **Readable output**: a timestamp and line-number gutter, and semantic coloring of IPs, URLs, log levels, HTTP methods, paths, sizes and more.
 - **Split panes and tabs**: split right or down, drag tabs between panes, and see at a glance which background tab is busy or done.
 - **tmux integration**: run `tmux -CC` in a local or SSH session for native window tabs and split panes, with scrollback, search, resizing and detach/reattach.
-- **Filer**: browse over SFTP, FTP or the local disk, with drag and drop to and from your desktop. Sort the Filer by name, size or modification time.
+- **Filer**: browse over SFTP, FTP or the local disk, with desktop file drag and drop on Windows, macOS and Linux/X11. On Linux/Wayland, use Upload for files or folders and Download for files or folders. Sort by name, size or modification time.
 - **Sender**: saved commands and multi-line scripts, sent to one session or all of them, optionally on a timer.
 - **File transfer in the terminal**: ZMODEM (`rz` / `sz`) and XMODEM.
 - **Everyday details**: themes, fonts and cursor style, custom encodings and locale, session recording, Copy on Select, a warning before multi-line pastes, rebindable shortcuts, and export / import of all settings.
@@ -49,13 +49,13 @@ Download from [Releases](https://github.com/jinmeng3/EdgeTerm/releases):
 
 - Builds are not notarized or Authenticode-signed, so the OS may warn on first launch.
 - The portable zip keeps all its data in the `data` folder next to `EdgeTerm.exe`. Saved passwords do not carry over to another machine.
-- The `.rpm` needs WebKitGTK 4.1 (Fedora has it). On older distributions, use the AppImage.
-- Installed copies update themselves (**Help → Check for Updates…**). The portable copy only tells you a new version is out.
+- Linux packages require their corresponding native desktop libraries.
+- Use **File → Check for Updates…** to check. Windows x64 portable copies can install signed updates in-app; other packages open Releases for a manual download.
 
 ## Getting started
 
 1. **Session → New Session…** (`⌘N` / `Alt+N`) creates a session; double-click it in the Session panel to connect. Right-click a session to edit, duplicate, move or delete it.
-2. The **Filer** on the right shows the active tab's files and transfer progress. Drop files onto it to upload, drag entries out to download, or press `⌘J` / `Ctrl+Shift+J` to jump to the shell's working directory.
+2. The **Filer** on the right shows the active tab's files and transfer progress. On Windows, macOS and Linux/X11, drop files onto it to upload or drag entries out to download. On Linux/Wayland, use **Upload** for files or folders and **Download** for files or folders; desktop file drag and drop is unavailable.
 3. The **Sender** at the bottom sends text to the current session or to all sessions. Save frequently used commands as tags.
 4. Right-click a tab to **Save Session…** (connection settings), **Duplicate Session** (a new connection), or **Split Right / Split Down**. Splits are also in **View**; drag a tab onto another pane to move it there.
 5. **Edit** holds the copy/paste behavior (right click, Copy on Select, OSC 52), and **View** holds the theme, fonts and **Keyboard Shortcuts…**.

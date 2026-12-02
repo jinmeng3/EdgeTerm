@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>EdgeTerm — Terminal, SSH, FTP &amp; Serial Client</title>
-<meta name="description" content="EdgeTerm — a fast, native terminal, SSH, FTP and serial client built with Rust + Tauri. From cloud servers to edge devices: pure-Rust SSH stack, timestamp gutter, ZMODEM transfers, auto updates.">
+<meta name="description" content="EdgeTerm — a fast, native terminal, SSH, FTP and serial client built with Rust, egui and egui_xterm. From cloud servers to edge devices: pure-Rust SSH stack, timestamp gutter, ZMODEM transfers, signed updates.">
 <link rel="icon" type="image/png" href="icon.png?v=2">
 <link rel="stylesheet" href="style.css">
 <style>
@@ -77,11 +77,11 @@
     <span data-i18n="zh">从云端到边缘，一个终端连接一切</span>
   </p>
   <p class="sub">
-    <span data-i18n="en">Terminal, SSH, FTP and serial in one native client, built with Rust + Tauri v2 and a React + xterm.js frontend. The entire SSH stack is pure Rust (russh) — no libssh2, no OpenSSL, no pkg-config.</span>
-    <span data-i18n="zh">终端、SSH、FTP 与串口集于一个原生客户端，基于 Rust + Tauri v2 与 React + xterm.js 前端构建。SSH 协议栈由纯 Rust（russh）实现，不依赖 libssh2、OpenSSL 或 pkg-config。</span>
+    <span data-i18n="en">Terminal, SSH, FTP and serial in one native client, built with Rust, egui and egui_xterm. The entire SSH stack is pure Rust (russh) — no libssh2, no OpenSSL, no pkg-config.</span>
+    <span data-i18n="zh">终端、SSH、FTP 与串口集于一个原生客户端，界面基于 Rust 和 egui，终端使用 egui_xterm。SSH 协议栈由纯 Rust（russh）实现，不依赖 libssh2、OpenSSL 或 pkg-config。</span>
   </p>
   <div class="badges">
-    <span class="badge">Rust + Tauri v2</span>
+    <span class="badge">Rust + egui</span>
     <span class="badge">Pure-Rust SSH</span>
     <span class="badge">ZMODEM rz / sz</span>
     <span class="badge">24-bit Color</span>
@@ -125,8 +125,8 @@
 <section id="download" class="container">
   <h2><span data-i18n="en">Download</span><span data-i18n="zh">下载</span></h2>
   <p class="section-sub">
-    <span data-i18n="en">Native installers for every supported platform, signed for automatic updates.</span>
-    <span data-i18n="zh">各平台原生安装包，均附带自动更新签名。</span>
+    <span data-i18n="en">Native installers for every supported platform. In-app update installation is available only for Windows x64 portable builds.</span>
+    <span data-i18n="zh">提供各平台原生安装包；只有 Windows x64 便携版支持应用内安装更新。</span>
   </p>
   <div class="dl-grid">
     <a class="dl-card" href="https://github.com/jinmeng3/EdgeTerm/releases/latest">
@@ -161,8 +161,8 @@
       <a href="https://github.com/jinmeng3/EdgeTerm/blob/main/README.zh-CN.md">简体中文文档</a>
     </p>
     <p style="margin-top: 6px;">
-      <span data-i18n="en">Built with Rust + Tauri.</span>
-      <span data-i18n="zh">使用 Rust + Tauri 构建。</span>
+      <span data-i18n="en">Built with Rust + egui.</span>
+      <span data-i18n="zh">使用 Rust + egui 构建。</span>
     </p>
   </div>
 </footer>

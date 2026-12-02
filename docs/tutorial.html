@@ -98,7 +98,7 @@
     <a href="#zmodem"><span data-i18n="en">ZMODEM Transfers</span><span data-i18n="zh">ZMODEM 传输</span></a>
     <a href="#display"><span data-i18n="en">Display Settings</span><span data-i18n="zh">显示设置</span></a>
     <a href="#data"><span data-i18n="en">Export &amp; Import</span><span data-i18n="zh">数据导出与导入</span></a>
-    <a href="#updates"><span data-i18n="en">Updates</span><span data-i18n="zh">自动更新</span></a>
+    <a href="#updates"><span data-i18n="en">Updates</span><span data-i18n="zh">检查更新</span></a>
     <a href="#shortcuts"><span data-i18n="en">Keyboard Shortcuts</span><span data-i18n="zh">快捷键一览</span></a>
     <a href="#faq"><span data-i18n="en">Limitations &amp; FAQ</span><span data-i18n="zh">限制与常见问题</span></a>
   </nav>
@@ -127,8 +127,8 @@
       </ul>
       <div class="callout warn">
         <span class="callout-tag"><span data-i18n="en">Note</span><span data-i18n="zh">注意</span></span>
-        <span data-i18n="en">Releases are not yet notarized on macOS or Authenticode-signed on Windows, so the OS may warn on first launch. On macOS, right-click the app and choose <em>Open</em>; on Windows, click <em>More info → Run anyway</em>. Automatic updates are still cryptographically signed and verified.</span>
-        <span data-i18n="zh">当前版本尚未做 macOS 公证 / Windows 代码签名，首次启动系统可能弹出安全提示。macOS 下右键应用选择「打开」；Windows 下点击「更多信息 → 仍要运行」。应用内自动更新仍然经过签名校验，安全性不受影响。</span>
+        <span data-i18n="en">Releases are not yet notarized on macOS or Authenticode-signed on Windows, so the OS may warn on first launch. On macOS, right-click the app and choose <em>Open</em>; on Windows, click <em>More info → Run anyway</em>. Updates are checked only when you choose <span class="menu-path">File → Check for Updates…</span>; Windows x64 portable copies verify signed updates before installation.</span>
+        <span data-i18n="zh">当前版本尚未做 macOS 公证 / Windows 代码签名，首次启动系统可能弹出安全提示。macOS 下右键应用选择「打开」；Windows 下点击「更多信息 → 仍要运行」。更新需要通过 <span class="menu-path">File → Check for Updates…</span> 手动检查；Windows x64 便携版会在安装前校验更新签名。</span>
       </div>
     </section>
 
@@ -261,14 +261,14 @@
       <p><span data-i18n="en">Toolbar actions:</span><span data-i18n="zh">工具栏操作：</span></p>
       <ul>
         <li><span data-i18n="en"><strong>New folder</strong> — create a directory in the current path;</span><span data-i18n="zh"><strong>New folder</strong> —— 在当前路径新建目录；</span></li>
-        <li><span data-i18n="en"><strong>Upload files</strong> / <strong>Upload folder</strong> — pick local files or whole folders to upload to the current remote directory (SSH sessions); folders are recreated recursively;</span><span data-i18n="zh"><strong>Upload files</strong> / <strong>Upload folder</strong> —— 选择本地文件或整个文件夹上传到当前远程目录（SSH 会话），文件夹会递归重建；</span></li>
+        <li><span data-i18n="en"><strong>Upload</strong> — opens a dialog with <strong>Choose files</strong> and <strong>Choose folder</strong> to upload local files or a folder to the current remote directory (SSH sessions); folders are recreated recursively;</span><span data-i18n="zh"><strong>Upload</strong> —— 打开包含 <strong>Choose files</strong> 和 <strong>Choose folder</strong> 的对话框，可将本地文件或文件夹上传到当前远程目录（SSH 会话）；文件夹会递归重建；</span></li>
         <li><span data-i18n="en"><strong>Download</strong> — download the selected remote file to a local location, or a remote folder (with everything inside it) into a local directory you choose;</span><span data-i18n="zh"><strong>Download</strong> —— 把选中的远程文件下载到本地，或把远程文件夹（含全部内容）下载到你选择的本地目录中；</span></li>
         <li><span data-i18n="en"><strong>Delete</strong>, <strong>Refresh</strong>, <strong>Parent folder</strong> — manage and navigate the listing;</span><span data-i18n="zh"><strong>Delete</strong>、<strong>Refresh</strong>、<strong>Parent folder</strong> —— 删除、刷新、返回上级目录；</span></li>
-        <li><span data-i18n="en"><strong>Drag &amp; drop</strong> — drop files or folders from your system file manager onto the Filer to upload them; a progress indicator tracks each transfer.</span><span data-i18n="zh"><strong>拖拽上传</strong> —— 直接把文件或文件夹从系统文件管理器拖进 Filer 即可上传，每个传输都有进度显示。</span></li>
+        <li><span data-i18n="en"><strong>Drag &amp; drop</strong> — on Windows, macOS and Linux/X11, drop files or folders from your system file manager onto the Filer to upload them, or drag entries out to download. On Linux/Wayland, use <strong>Upload</strong> to choose local files or folders, or the <strong>Download</strong> action for individual remote files; desktop file drag and drop is unavailable.</span><span data-i18n="zh"><strong>拖放</strong> —— Windows、macOS 和 Linux/X11 可从系统文件管理器拖入文件或文件夹上传，也可拖出条目下载。Linux/Wayland 请使用 <strong>Upload</strong> 选择文件或文件夹上传，或使用 <strong>Download</strong> 下载单个远程文件；该平台暂不支持系统文件拖放。</span></li>
       </ul>
       <p class="dim">
-        <span data-i18n="en">Double-click a folder to enter it, or a file to open it in your default application; right-click an entry to open it with another application, download it, copy its path or delete it. A remote file opens as a local copy, and every save is sent back to the server.</span>
-        <span data-i18n="zh">双击目录进入，双击文件用默认应用打开；右击条目可选择其他应用打开、下载、复制路径或删除。远程文件以本地副本打开，每次保存都会回传服务器。</span>
+        <span data-i18n="en">Double-click a folder to enter it, or a file to open it in your default application. Right-click an entry to open it with another application, download it, copy its path, rename it or delete it. A remote file opens as a local copy, and every save is sent back to the server.</span>
+        <span data-i18n="zh">双击目录进入，或双击文件用默认应用打开。右击条目可选择其他应用打开、下载、复制路径、重命名或删除。远程文件以本地副本打开，每次保存都会回传服务器。</span>
       </p>
     </section>
 
@@ -360,14 +360,14 @@
     </section>
 
     <section id="updates">
-      <h2><span class="sec-icon">🔄</span><span data-i18n="en">Updates</span><span data-i18n="zh">自动更新</span></h2>
+      <h2><span class="sec-icon">🔄</span><span data-i18n="en">Updates</span><span data-i18n="zh">检查更新</span></h2>
       <p>
-        <span data-i18n="en">EdgeTerm checks the latest GitHub Release on startup. When a newer version exists, it can download, verify, install and restart — all in-app. You can also check manually via <span class="menu-path">Help → Check for Updates…</span>.</span>
-        <span data-i18n="zh">EdgeTerm 启动时自动检查 GitHub 最新 Release。发现新版本后可在应用内完成下载、校验、安装并重启。也可以随时通过 <span class="menu-path">Help → Check for Updates…</span> 手动检查。</span>
+        <span data-i18n="en">Check the latest GitHub Release from <span class="menu-path">File → Check for Updates…</span>. Windows x64 portable copies can download, verify and install a signed update in-app; other packages open the Releases page for a manual download.</span>
+        <span data-i18n="zh">可通过 <span class="menu-path">File → Check for Updates…</span> 检查 GitHub 最新 Release。Windows x64 便携版可在应用内下载、校验并安装签名更新；其他安装包会打开 Releases 页面供手动下载。</span>
       </p>
       <p class="dim">
-        <span data-i18n="en">Update bundles are signed with a Tauri updater key and verification cannot be disabled. Supported: Windows x64, macOS Apple Silicon, Linux x64 / ARM64; Linux AppImage, DEB and RPM installs update in their original package format.</span>
-        <span data-i18n="zh">更新包使用 Tauri updater 密钥签名，签名校验不可关闭。支持 Windows x64、macOS Apple Silicon、Linux x64 / ARM64；Linux AppImage、DEB 和 RPM 安装会按原包格式更新。</span>
+        <span data-i18n="en">The Windows portable package is verified with a pinned public key and a version-bound signature. In-place installation is available only for Windows x64 portable copies; installed packages use the matching download from Releases.</span>
+        <span data-i18n="zh">Windows 便携更新会使用固定公钥校验，并由签名绑定版本号。只有 Windows x64 便携版支持原位安装；其他安装包请从 Releases 下载对应版本。</span>
       </p>
     </section>
 
@@ -426,8 +426,8 @@
       <a href="https://github.com/jinmeng3/EdgeTerm/blob/main/README.zh-CN.md">简体中文文档</a>
     </p>
     <p style="margin-top: 6px;">
-      <span data-i18n="en">Built with Rust + Tauri.</span>
-      <span data-i18n="zh">使用 Rust + Tauri 构建。</span>
+      <span data-i18n="en">Built with Rust, egui and egui_xterm.</span>
+      <span data-i18n="zh">使用 Rust、egui 和 egui_xterm 构建。</span>
     </p>
   </div>
 </footer>
