@@ -401,7 +401,7 @@ impl NativeApp {
                             }
                         }
                     }
-                });
+                })
         }).inner;
         state.offset = scroll.state.clamped_offset().x;
         let left = state.offset > TAB_EDGE_TOLERANCE;

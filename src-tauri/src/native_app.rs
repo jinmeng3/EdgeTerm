@@ -3050,8 +3050,8 @@ impl NativeApp {
         let info = crate::session::make_info(&id, &profile);
         let is_file_session = matches!(info.kind, crate::model::SessionKind::Ftp | crate::model::SessionKind::Sftp);
         let key = info.profile_id.as_deref().unwrap_or(&info.name);
-        let used_numbers: std::collections::HashSet<_> = self.terminals.values().map(|session| session.tab_number).collect();
-        let used_ordinals: std::collections::HashSet<_> = self.terminals.values()
+        let used_numbers: HashSet<_> = self.terminals.values().map(|session| session.tab_number).collect();
+        let used_ordinals: HashSet<_> = self.terminals.values()
             .filter(|session| session.info.profile_id.as_deref().unwrap_or(&session.info.name) == key)
             .map(|session| session.tab_ordinal).collect();
         let tab_number = (1..).find(|number| !used_numbers.contains(number)).unwrap();

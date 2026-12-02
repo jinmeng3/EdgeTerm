@@ -29,12 +29,11 @@ impl Completion {
         let mut edited = false;
         ui.input_mut(|input| input.events.retain(|event| {
             match event {
-                Event::Ime(ImeEvent::Preedit(text)) => self.composing = !text.is_empty(),
+                Event::Ime(ImeEvent::Preedit { text, .. }) => self.composing = !text.is_empty(),
                 Event::Ime(ImeEvent::Commit(_)) => {
                     self.composing = false;
                     edited = true;
                 }
-                Event::Ime(ImeEvent::Disabled) => self.composing = false,
                 Event::Text(_) | Event::Paste(_) | Event::Cut => edited = true,
                 _ => {}
             }

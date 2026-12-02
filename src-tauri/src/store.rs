@@ -650,8 +650,10 @@ impl Store {
                 if entries.len() > MAX_COMMAND_HISTORY {
                     // Evict the least recently used entry, not the oldest
                     // insertion: a daily-driver command can have an old entry.
-                    if let Some(oldest) = entries.iter().enumerate().min_by_key(|(_, entry)| entry.last_used) {
-                        entries.remove(oldest.0);
+                    if let Some(oldest) = entries.iter().enumerate()
+                        .min_by_key(|(_, entry)| entry.last_used).map(|(index, _)| index)
+                    {
+                        entries.remove(oldest);
                     }
                 }
             }

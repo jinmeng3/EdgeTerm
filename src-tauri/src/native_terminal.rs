@@ -427,9 +427,16 @@ impl NativeApp {
                 } else {
                     payload = text.replace("\r\n", "\r").replace('\n', "\r");
                 }
-                let id = id.clone();
-                if let Err(error) = self.send_terminal_input(&id, &payload) {
-                    self.notice = Some(error.to_string());
+                let target = if session.tmux.is_active() {
+                    session.tmux.sender_pane().map(super::command::SenderTarget::Tmux)
+                } else {
+                    Some(super::command::SenderTarget::Shell)
+                };
+                if let Some(target) = target {
+                    let id = id.clone();
+                    if let Err(error) = self.send_sender_input(&id, target, &payload) {
+                        self.notice = Some(error.to_string());
+                    }
                 }
             }
             TerminalPrompt::ClipboardWrite(text) if accept || always => {
