@@ -46,15 +46,18 @@ fn dropping_a_folder_on_the_filer_merges_it_into_the_shown_directory() {
     std::fs::write(destination.join("project/keep.txt"), b"kept").unwrap();
     std::fs::write(destination.join("project/README.md"), b"stale").unwrap();
 
+    let (progress, mut updates) = tokio::sync::mpsc::unbounded_channel();
     let summary = fs_local::copy_into(
         source.to_str().unwrap(),
         destination.to_str().unwrap(),
-        &silent_progress(),
+        &progress,
     )
     .unwrap();
 
     assert_eq!(summary.files, 2);
     assert_eq!(summary.skipped, 0);
+    let last = std::iter::from_fn(|| updates.try_recv().ok()).last().unwrap();
+    assert_eq!((last.transferred, last.total), (45, 45));
     let copied = destination.join("project");
     assert_eq!(std::fs::read(copied.join("README.md")).unwrap(), b"hello");
     assert_eq!(

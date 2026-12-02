@@ -1,10 +1,34 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+use std::time::Duration;
+
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
-use super::{Connection, NativeApp, Side};
+use super::{command::ActivityKind, Connection, NativeApp, NativeTerminal, Side};
 use crate::native_layout::SplitDirection;
 use crate::native_theme::Palette;
 
 const TAB_STRIP_HEIGHT: f32 = 30.0;
+const TAB_ACTION_WIDTH: f32 = 24.0;
+const TAB_OVERFLOW_FADE: f32 = 28.0;
+const TAB_EDGE_TOLERANCE: f32 = 1.0;
+
+#[derive(Clone, Copy, Default)]
+struct TabStripState {
+    offset: f32,
+    active_number: Option<usize>,
+    overflowing: bool,
+}
+
+struct WorkspaceTab<'a> {
+    index: usize,
+    id: &'a String,
+    session: &'a NativeTerminal,
+    left: f32,
+    right: f32,
+    number: Arc<egui::Galley>,
+    title: Arc<egui::Galley>,
+}
 
 #[derive(Clone)]
 struct TabDrag {
@@ -43,7 +67,7 @@ impl NativeApp {
                     ui.scope_builder(egui::UiBuilder::new().id_salt(pane).max_rect(rect), |pane_ui| {
                         pane_ui.set_clip_rect(rect);
                         let strip = rect.with_max_y((rect.top() + TAB_STRIP_HEIGHT).min(rect.bottom()));
-                        self.show_tab_strip(pane_ui, strip, pane, colors, use_zh, &mut action);
+                        let restore_focus = self.show_tab_strip(pane_ui, strip, pane, colors, use_zh, &mut action);
                         let body = rect.with_min_y(strip.bottom());
                         pane_ui.scope_builder(egui::UiBuilder::new().id_salt("terminal").max_rect(body), |body_ui| {
                             body_ui.set_clip_rect(body);
@@ -111,6 +135,9 @@ impl NativeApp {
                                 }
                             }
                         });
+                        if let Some(focus) = restore_focus {
+                            pane_ui.memory_mut(|memory| memory.request_focus(focus));
+                        }
                         if !single_pane && self.active_pane == *pane {
                             pane_ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, colors.accent), egui::StrokeKind::Inside);
                         }
@@ -149,41 +176,103 @@ impl NativeApp {
     }
 
     fn show_tab_strip(&self, ui: &mut egui::Ui, area: Rect, pane: &str, colors: &Palette, use_zh: bool,
-                      action: &mut Option<WorkspaceAction>) {
+                      action: &mut Option<WorkspaceAction>) -> Option<egui::Id> {
         let tabs = self.pane_tabs.get(pane).map_or(&[][..], Vec::as_slice);
         let active = self.pane_active.get(pane);
         ui.painter().rect_filled(area, 0.0, colors.chrome);
         ui.painter().hline(area.x_range(), area.bottom(), Stroke::new(1.0, colors.border));
-        let toolbar_width = area.width().min(84.0);
-        let toolbar = area.with_min_x(area.right() - toolbar_width);
+        let font_size = ui.style().override_font_id.as_ref().map_or(12.0, |font| font.size);
+        let font = egui::FontId::proportional(font_size);
+        let number_font = egui::FontId::proportional(font_size * 0.9);
+        let mut total_width = 0.0;
+        let measured: Vec<_> = tabs.iter().enumerate().filter_map(|(index, id)| {
+            let session = self.terminals.get(id)?;
+            let selected = active == Some(id);
+            let number = ui.painter().layout_no_wrap(format!("{}.", session.tab_number), number_font.clone(), colors.muted);
+            let title = ui.painter().layout_no_wrap(tab_title(session).into_owned(), font.clone(),
+                if selected { colors.text } else { colors.muted });
+            let left = total_width;
+            total_width += (number.size().x + title.size().x + 57.0).clamp(74.0, 220.0);
+            Some(WorkspaceTab { index, id, session, left, right: total_width, number, title })
+        }).collect();
+
+        let state_id = ui.make_persistent_id("tab-strip-state");
+        let mut state = ui.data(|data| data.get_temp::<TabStripState>(state_id)).unwrap_or_default();
+        let available = area.width();
+        let overflow = total_width > (available - 2.0 * TAB_ACTION_WIDTH).max(0.0) + TAB_EDGE_TOLERANCE;
+        let action_count = if overflow { 5 } else { 2 };
+        let action_width = TAB_ACTION_WIDTH.min(available * 0.75 / action_count as f32);
+        let toolbar = area.with_min_x(area.right() - action_width * action_count as f32);
         let tab_area = area.with_max_x(toolbar.left());
-        ui.scope_builder(egui::UiBuilder::new().id_salt("tabs").max_rect(tab_area), |ui| {
+        let viewport_width = tab_area.width();
+        let max_offset = (total_width - viewport_width).max(0.0);
+        let padding = TAB_OVERFLOW_FADE.min(viewport_width / 4.0);
+        let shown = measured.iter().find(|tab| active == Some(tab.id));
+        let active_number = shown.map(|tab| tab.session.tab_number);
+        let mut offset = state.offset.clamp(0.0, max_offset);
+        if active_number != state.active_number || overflow != state.overflowing {
+            if let Some(tab) = shown {
+                if tab.left < offset && tab.right <= offset + viewport_width {
+                    offset = (tab.left - padding).max(0.0);
+                } else if tab.right > offset + viewport_width && tab.left >= offset {
+                    offset = (tab.right + padding - viewport_width).min(max_offset);
+                }
+            }
+        }
+        state.active_number = active_number;
+        state.overflowing = overflow;
+        let focused = ui.memory(|memory| memory.focused());
+
+        let scroll = ui.scope_builder(egui::UiBuilder::new().id_salt("tabs").max_rect(tab_area), |ui| {
             ui.set_clip_rect(tab_area);
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
             egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+                .horizontal_scroll_offset(offset).content_margin(0.0).animated(false)
                 .auto_shrink([false, false]).show(ui, |ui| {
                     let position = ui.input(|input| input.pointer.interact_pos()).filter(|pos| tab_area.contains(*pos));
                     let mut drag = position.and_then(|_| egui::DragAndDrop::payload::<TabDrag>(ui.ctx()));
                     let mut insert_before = None;
-                    let mut start = tab_area.left();
-                    let mut end = tab_area.left();
-                    ui.horizontal(|ui| {
-                        for (index, id) in tabs.iter().enumerate() {
-                            let Some(session) = self.terminals.get(id) else { continue; };
-                            let selected = active == Some(id);
+                    let (_, row) = ui.allocate_space(Vec2::new(total_width, tab_area.height()));
+                    for tab in &measured {
+                            let WorkspaceTab { index, id, session, left, right, number, title } = tab;
+                            let selected = active == Some(*id);
+                            let rect = row.with_min_x(row.left() + left).with_max_x(row.left() + right);
+                            if let (Some(drag), Some(pos)) = (&drag, position) {
+                                if drag.id != **id && insert_before.is_none() && pos.x < rect.center().x {
+                                    insert_before = Some((*id, rect.left()));
+                                }
+                            }
+                            if !ui.is_rect_visible(rect) { continue; }
+                            let response = ui.interact(rect, ui.make_persistent_id(("tab", id)), Sense::click_and_drag());
                             let tint = session.info.color.as_deref().and_then(|value| Color32::from_hex(value).ok())
                                 .unwrap_or(colors.accent);
-                            let font = egui::FontId::proportional(ui.style().override_font_id.as_ref().map_or(12.0, |font| font.size));
-                            let title = ui.painter().layout_no_wrap(session.info.name.clone(), font.clone(), colors.text);
-                            let width = (title.size().x + 50.0).clamp(74.0, 220.0);
-                            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, TAB_STRIP_HEIGHT), Sense::click_and_drag());
                             let close = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), Vec2::splat(20.0));
                             let close_response = ui.interact(close, response.id.with("close"), Sense::click());
-                            let fill = if selected { colors.editor } else if response.contains_pointer() { colors.hover } else { colors.chrome };
+                            let activity = session.activity_status();
+                            let background_activity = activity.filter(|_| !selected).map(|(_, running)| running);
+                            let time = ui.input(|input| input.time);
+                            let finish_id = response.id.with("finished-at");
+                            let finished_for = ui.data_mut(|data| {
+                                if background_activity == Some(false) {
+                                    Some((time - *data.get_temp_mut_or_insert_with(finish_id, || time)) as f32)
+                                } else {
+                                    data.remove::<f64>(finish_id);
+                                    None
+                                }
+                            });
+                            let motion = ui.style().animation_time > 0.0;
+                            let fill = if selected { colors.editor }
+                                else if let Some(elapsed) = finished_for {
+                                    let flash = if motion { (1.0 - elapsed / 0.76).max(0.0).powi(3) } else { 0.0 };
+                                    colors.editor.lerp_to_gamma(tint, 0.12 + flash * 0.2)
+                                } else if response.contains_pointer() { colors.hover }
+                                else { colors.chrome };
                             ui.painter().rect_filled(rect, 0.0, fill);
-                            if selected {
+                            if selected || finished_for.is_some() || background_activity == Some(true) && !motion {
                                 ui.painter().hline(rect.x_range(), rect.top() + 1.0, Stroke::new(2.0, tint));
+                            }
+                            if motion {
+                                paint_tab_activity(ui, rect, tint, time, background_activity, finished_for);
                             }
                             ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, colors.border));
                             let dot = match session.connection {
@@ -191,18 +280,26 @@ impl NativeApp {
                                 Connection::Connecting => colors.warning,
                                 Connection::Closed => colors.muted,
                             };
-                            ui.painter().circle_filled(Pos2::new(rect.left() + 12.0, rect.center().y), 3.0, dot);
-                            let title_clip = rect.with_min_x(rect.left() + 22.0).with_max_x(close.left() - 2.0);
-                            let title_color = if selected { colors.text } else { colors.muted };
-                            ui.painter().with_clip_rect(title_clip).text(
-                                Pos2::new(title_clip.left(), rect.center().y), egui::Align2::LEFT_CENTER,
-                                &session.info.name, font, title_color,
+                            let number_pos = Pos2::new(rect.left() + 10.0, rect.center().y - number.size().y / 2.0);
+                            ui.painter().galley(number_pos, Arc::clone(number), colors.muted);
+                            let dot_center = Pos2::new(number_pos.x + number.size().x + 10.0, rect.center().y);
+                            if finished_for.is_some() {
+                                ui.painter().circle_filled(dot_center, 6.0, tint.gamma_multiply(0.22));
+                            }
+                            ui.painter().circle_filled(dot_center, 3.0, dot);
+                            let title_clip = rect.with_min_x(dot_center.x + 10.0).with_max_x(close.left() - 2.0);
+                            let title_color = if selected || finished_for.is_some() { colors.text } else { colors.muted };
+                            ui.painter().with_clip_rect(title_clip).galley_with_override_text_color(
+                                Pos2::new(title_clip.left(), rect.center().y - title.size().y / 2.0),
+                                Arc::clone(title), title_color,
                             );
                             if selected || response.contains_pointer() || close_response.hovered() {
                                 if close_response.hovered() { ui.painter().rect_filled(close, 4.0, colors.hover); }
                                 ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "×",
                                     egui::FontId::proportional(15.0), colors.muted);
                             }
+                            let id = *id;
+                            let index = *index;
                             if close_response.clicked() || response.clicked_by(egui::PointerButton::Middle) {
                                 *action = Some(WorkspaceAction::Close(vec![id.clone()]));
                             } else if response.clicked() {
@@ -212,13 +309,6 @@ impl NativeApp {
                                 egui::DragAndDrop::set_payload(ui.ctx(), TabDrag { id: id.clone(), pane: pane.to_owned() });
                                 if position.is_some() {
                                     drag = egui::DragAndDrop::payload::<TabDrag>(ui.ctx());
-                                }
-                            }
-                            if index == 0 { start = rect.left(); }
-                            end = rect.right();
-                            if let (Some(drag), Some(pos)) = (&drag, position) {
-                                if drag.id != *id && insert_before.is_none() && pos.x < rect.center().x {
-                                    insert_before = Some((id, rect.left()));
                                 }
                             }
                             response.context_menu(|ui| {
@@ -268,9 +358,23 @@ impl NativeApp {
                                 ui.close();
                             }
                         });
-                            response.on_hover_text(&session.info.name);
-                        }
-                    });
+                            response.on_hover_ui(|ui| {
+                                ui.label(format!("{}. {}", session.tab_number, tab_title(session)));
+                                ui.label(format!("{} · {}", session.info.protocol, session.info.address));
+                                if let Some((kind, running)) = activity {
+                                    let label = activity_label(kind, running, use_zh);
+                                    if running {
+                                        ui.label(label);
+                                    } else {
+                                        let hint = if use_zh { "选择以查看" } else { "select to view" };
+                                        ui.label(format!("{label} — {hint}"));
+                                    }
+                                } else if !session.status.is_empty() {
+                                    ui.label(&session.status);
+                                }
+                            });
+                    }
+                    let end = row.right();
                     let blank = tab_area.with_min_x(end.max(tab_area.left())).intersect(tab_area);
                     if blank.is_positive() && ui.interact(blank, ui.scope_id().with("blank"), Sense::click()).clicked() {
                         *action = Some(WorkspaceAction::Activate(pane.to_owned()));
@@ -285,7 +389,7 @@ impl NativeApp {
                                 insert_before.map(|(id, _)| id.clone()), None));
                         } else {
                             let clip = ui.clip_rect();
-                            let delta = if pos.x < clip.left() + 20.0 && start < clip.left() { 10.0 }
+                            let delta = if pos.x < clip.left() + 20.0 && row.left() < clip.left() { 10.0 }
                                 else if pos.x > clip.right() - 20.0 && end > clip.right() { -10.0 }
                                 else { 0.0 };
                             if delta != 0.0 {
@@ -295,29 +399,86 @@ impl NativeApp {
                         }
                     }
                 });
-        });
-        ui.scope_builder(egui::UiBuilder::new().id_salt("tab-actions").max_rect(toolbar.shrink2(Vec2::new(3.0, 3.0)))
-            .layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-                ui.set_clip_rect(toolbar);
-                ui.spacing_mut().interact_size.y = 22.0;
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.spacing_mut().button_padding = Vec2::new(4.0, 1.0);
-                ui.menu_button("⌄", |ui| {
-                    ui.set_min_width(208.0);
-                    for id in tabs {
-                        if let Some(session) = self.terminals.get(id) {
-                            if crate::native_titlebar::menu_radio(ui, active == Some(id), &session.info.name).clicked() {
-                                *action = Some(WorkspaceAction::Activate(id.clone()));
-                            }
+        }).inner;
+        state.offset = scroll.state.clamped_offset().x;
+        let left = state.offset > TAB_EDGE_TOLERANCE;
+        let right = state.offset < max_offset - TAB_EDGE_TOLERANCE;
+        if left { paint_tab_fade(ui, tab_area, padding, colors.chrome, true); }
+        if right { paint_tab_fade(ui, tab_area, padding, colors.chrome, false); }
+
+        let mut restore_focus = None;
+        ui.scope_builder(egui::UiBuilder::new().id_salt("tab-actions").max_rect(toolbar), |ui| {
+            ui.set_clip_rect(toolbar);
+            ui.spacing_mut().button_padding = Vec2::ZERO;
+            ui.spacing_mut().interact_size = Vec2::ZERO;
+            let button = |index: usize| Rect::from_center_size(
+                Pos2::new(toolbar.left() + (index as f32 + 0.5) * action_width, toolbar.center().y),
+                Vec2::new((action_width - 2.0).max(0.0), toolbar.height().min(22.0)),
+            );
+            let new = ui.place(button(action_count - 2), egui::Button::new("+").frame(false))
+                .on_hover_text(if use_zh { "新建会话" } else { "New Session" });
+            if new.clicked() {
+                *action = Some(WorkspaceAction::New(pane.to_owned()));
+            }
+            let split = ui.place(button(action_count - 1), egui::Button::new("◫").frame(false))
+                .on_hover_text(if use_zh { "拆分窗格" } else { "Split pane" });
+            egui::Popup::menu(&split).align(egui::RectAlign::BOTTOM_END)
+                .show(|ui| self.split_menu(ui, pane, active.map(String::as_str), use_zh, action));
+            if overflow {
+                for (index, can_scroll, arrow, label) in [
+                    (0, left, "‹", if use_zh { "向左滚动" } else { "Scroll Left" }),
+                    (1, right, "›", if use_zh { "向右滚动" } else { "Scroll Right" }),
+                ] {
+                    let rect = button(index);
+                    if ui.input(|input| (input.pointer.button_pressed(egui::PointerButton::Primary)
+                        || input.pointer.button_released(egui::PointerButton::Primary))
+                        && input.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))) {
+                        restore_focus = focused;
+                    }
+                    let response = ui.add_enabled_ui(can_scroll, |ui| {
+                        ui.place(rect, egui::Button::new(arrow).frame(false).sense(Sense::CLICK))
+                    }).inner.on_hover_text(label);
+                    if response.clicked() {
+                        let target = if index == 0 {
+                            measured.iter().rfind(|tab| tab.left < state.offset - TAB_EDGE_TOLERANCE)
+                                .map(|tab| tab.left - padding)
+                        } else {
+                            let edge = state.offset + viewport_width;
+                            measured.iter().find(|tab| tab.right > edge + TAB_EDGE_TOLERANCE)
+                                .map(|tab| tab.right + padding - viewport_width)
+                        };
+                        if let Some(target) = target {
+                            state.offset = target.clamp(0.0, max_offset);
+                            ui.ctx().request_repaint();
                         }
                     }
-                }).response.on_hover_text(if use_zh { "全部会话" } else { "All sessions" });
-                ui.menu_button("◫", |ui| self.split_menu(ui, pane, active.map(String::as_str), use_zh, action)).response
-                    .on_hover_text(if use_zh { "拆分窗格" } else { "Split pane" });
-                if ui.add(egui::Button::new("+").frame(false)).on_hover_text(if use_zh { "新建会话" } else { "New Session" }).clicked() {
-                    *action = Some(WorkspaceAction::New(pane.to_owned()));
                 }
-            });
+                let list = ui.place(button(2), egui::Button::new("⌄").frame(false))
+                    .on_hover_text(if use_zh { "所有会话" } else { "All sessions" });
+                egui::Popup::menu(&list).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                    let screen = ui.ctx().content_rect();
+                    ui.set_width((screen.width() - 24.0).clamp(1.0, 320.0));
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    egui::ScrollArea::vertical().max_height(screen.height() * 0.6)
+                        .auto_shrink([false, true]).show(ui, |ui| {
+                            for tab in &measured {
+                                let mut label = format!("{}. {}", tab.session.tab_number, tab_title(tab.session));
+                                if let Some((kind, running)) = tab.session.activity_status() {
+                                    label.push_str(" · ");
+                                    label.push_str(activity_label(kind, running, use_zh));
+                                }
+                                if ui.radio(active == Some(tab.id), label.as_str()).on_hover_text(label).clicked() {
+                                    state.active_number = None;
+                                    *action = Some(WorkspaceAction::Activate(tab.id.clone()));
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+            }
+        });
+        ui.data_mut(|data| data.insert_temp(state_id, state));
+        restore_focus
     }
 
     fn show_empty_pane(&self, ui: &mut egui::Ui, pane: &str, colors: &Palette,
@@ -448,6 +609,75 @@ impl NativeApp {
             }
         }
     }
+}
+
+fn tab_title(session: &NativeTerminal) -> Cow<'_, str> {
+    if session.tab_ordinal == 0 {
+        Cow::Borrowed(&session.info.name)
+    } else {
+        Cow::Owned(format!("{} ({})", session.info.name, session.tab_ordinal))
+    }
+}
+
+fn activity_label(kind: ActivityKind, running: bool, use_zh: bool) -> &'static str {
+    match (kind, running, use_zh) {
+        (ActivityKind::Command, true, false) => "command running",
+        (ActivityKind::Command, false, false) => "command finished",
+        (ActivityKind::Ai, true, false) => "AI running",
+        (ActivityKind::Ai, false, false) => "AI finished",
+        (ActivityKind::Command, true, true) => "命令正在运行",
+        (ActivityKind::Command, false, true) => "命令已完成",
+        (ActivityKind::Ai, true, true) => "AI 正在运行",
+        (ActivityKind::Ai, false, true) => "AI 已完成",
+    }
+}
+
+fn paint_tab_fade(ui: &egui::Ui, area: Rect, width: f32, color: Color32, left: bool) {
+    let (rect, start, end) = if left {
+        (area.with_max_x(area.left() + width), color, Color32::TRANSPARENT)
+    } else {
+        (area.with_min_x(area.right() - width), Color32::TRANSPARENT, color)
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), start);
+    mesh.colored_vertex(rect.right_top(), end);
+    mesh.colored_vertex(rect.right_bottom(), end);
+    mesh.colored_vertex(rect.left_bottom(), start);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(mesh);
+}
+
+fn paint_tab_activity(ui: &egui::Ui, rect: Rect, tint: Color32, time: f64,
+    activity: Option<bool>, finished_for: Option<f32>) {
+    let running = activity == Some(true);
+    let completing = finished_for.filter(|&elapsed| elapsed < 0.82);
+    if !running && completing.is_none() { return; }
+
+    let painter = ui.painter().with_clip_rect(rect);
+    if running {
+        let phase = (time / 1.7).sin() as f32;
+        let center = rect.center().x + rect.width() * 0.35 * phase;
+        let width = rect.width() * 0.4;
+        painter.hline(center - width / 2.0..=center + width / 2.0, rect.top() + 1.0,
+            Stroke::new(2.0, tint.gamma_multiply(0.9)));
+    }
+    for (index, (x, duration, delay)) in [
+        (0.18, 1.42, 0.0), (0.32, 1.55, 0.92), (0.46, 1.18, 0.34),
+        (0.61, 1.72, 1.14), (0.75, 1.38, 0.58), (0.87, 1.9, 1.42),
+    ].into_iter().enumerate() {
+        let progress = if let Some(elapsed) = completing {
+            (elapsed - (index % 3) as f32 * 0.07) / 0.68
+        } else {
+            ((time + delay) / duration).fract() as f32
+        };
+        if !(0.0..1.0).contains(&progress) { continue; }
+        let opacity = (progress / 0.16).min(1.0) * (1.0 - progress);
+        let y = rect.top() - 3.0 + (rect.height() + 6.0) * progress;
+        let radius = if running { 1.7 - progress } else { 1.0 + progress };
+        painter.circle_filled(Pos2::new(rect.left() + rect.width() * x, y), radius, tint.gamma_multiply(opacity));
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
 }
 
 fn drop_zone(rect: Rect, position: Pos2) -> (Option<Side>, Rect) {

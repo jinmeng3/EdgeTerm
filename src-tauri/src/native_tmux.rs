@@ -7,7 +7,9 @@ use eframe::egui;
 use egui_xterm::{ChannelInput, ScaleMode, TerminalConfig, TerminalRuntime};
 
 use crate::native_app::{terminal_channel_pair, TerminalChannels};
-use crate::native_app::terminal::terminal_mouse;
+use crate::error::{AppError, Result};
+use crate::native_app::command::{ActivityKind, CommandActivity};
+use crate::native_app::terminal::{apply_backspace, terminal_mouse};
 use crate::native_preferences::NativePreferences;
 use crate::native_search::TerminalSearch;
 use crate::native_semantic::SemanticColors;
@@ -73,6 +75,7 @@ struct Pane {
     focus: Option<egui::Id>,
     semantic: SemanticColors,
     search: TerminalSearch,
+    activity: CommandActivity,
 }
 
 impl Pane {
@@ -83,7 +86,7 @@ impl Pane {
         let mut runtime = TerminalRuntime::with_config(input, config);
         runtime.terminal_mut().resize(cols, rows);
         Self { runtime, channels, stream: PaneStream::default(), ready: false, focus: None,
-            semantic: SemanticColors::default(), search: TerminalSearch::default() }
+            semantic: SemanticColors::default(), search: TerminalSearch::default(), activity: CommandActivity::default() }
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -103,9 +106,9 @@ impl Pane {
         if self.stream.needs_translation(bytes) {
             scratch.clear();
             self.stream.feed(bytes, scratch);
-            self.runtime.terminal_mut().advance(scratch);
+            self.activity.advance(self.runtime.terminal_mut(), scratch);
         } else {
-            self.runtime.terminal_mut().advance(bytes);
+            self.activity.advance(self.runtime.terminal_mut(), bytes);
         }
     }
 
@@ -500,6 +503,37 @@ impl TmuxWorkspace {
         self.windows.iter().find(|window| window.id == id).map(|window| window.active_pane)
     }
 
+    pub(crate) fn sender_pane(&self) -> Option<u32> {
+        self.active_pane_id().filter(|&id| self.pane_activity(id).is_some())
+    }
+
+    pub(crate) fn pane_activity(&self, id: u32) -> Option<&CommandActivity> {
+        self.panes.get(&id).filter(|pane| self.connected && pane.ready).map(|pane| &pane.activity)
+    }
+
+    pub(crate) fn start_sender_activity(&mut self, id: u32, command: &str) -> Option<u64> {
+        let pane = self.panes.get_mut(&id)?;
+        pane.activity.start_sender(pane.runtime.terminal(), command)
+    }
+
+    pub(crate) fn note_sender_input(&mut self, id: u32, command: &str) {
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.activity.note_input(pane.runtime.terminal(), command);
+        }
+    }
+
+    pub(crate) fn update_activity(&mut self, now: Instant, active: bool) {
+        let current = self.active_pane_id();
+        for (id, pane) in &mut self.panes {
+            pane.activity.update(now, active && current == Some(*id));
+        }
+    }
+
+    pub(crate) fn activity_status(&self) -> Option<(ActivityKind, bool)> {
+        self.panes.values().filter_map(|pane| pane.activity.status())
+            .max_by_key(|(kind, running)| (*running, *kind == ActivityKind::Ai))
+    }
+
     pub(crate) fn active_runtime(&mut self) -> Option<&mut TerminalRuntime<ChannelInput>> {
         let id = self.active_pane_id()?;
         self.panes.get_mut(&id).map(|pane| &mut pane.runtime)
@@ -545,16 +579,28 @@ impl TmuxWorkspace {
         self.queue(Action::Command(command))
     }
 
-    fn input(&mut self, pane: u32, bytes: Vec<u8>) {
-        if self.panes.get(&pane).is_none_or(|pane| !pane.ready) || bytes.is_empty() {
-            return;
+    fn input(&mut self, pane: u32, bytes: Vec<u8>) -> bool {
+        if !self.connected || self.panes.get(&pane).is_none_or(|pane| !pane.ready) || bytes.is_empty() {
+            return false;
         }
         let len = bytes.len();
         if self.input_bytes + len > MAX_INPUT_BYTES {
             self.error = Some("tmux input queue is full. Wait for the connection to catch up.".to_owned());
-        } else if self.queue(Action::Input { pane, bytes, offset: 0 }) {
-            self.input_bytes += len;
+            return false;
         }
+        if !self.queue(Action::Input { pane, bytes, offset: 0 }) { return false; }
+        self.input_bytes += len;
+        true
+    }
+
+    pub(crate) fn send_target_input(&mut self, pane: u32, bytes: &[u8]) -> Result<()> {
+        if self.close_pane.is_some() || self.pane_activity(pane).is_none() {
+            return Err(AppError::new("The target tmux pane is unavailable"));
+        }
+        if !self.input(pane, bytes.to_vec()) {
+            return Err(AppError::new("The tmux input queue is full"));
+        }
+        Ok(())
     }
 
     pub(crate) fn send_input(&mut self, bytes: &[u8]) -> bool {
@@ -709,7 +755,7 @@ impl TmuxWorkspace {
     }
 
     pub(crate) fn show_in(&mut self, ui: &mut egui::Ui, config: &TerminalConfig, preferences: &NativePreferences,
-        focused: bool, accepting_input: bool, mut clipboard_output: impl FnMut(&[egui_xterm::TerminalEvent])) {
+        focused: bool, accepting_input: bool, erase: char, mut clipboard_output: impl FnMut(&[egui_xterm::TerminalEvent])) {
         self.set_config(config);
         if focused && !self.had_focus {
             self.focus_pane = true;
@@ -723,7 +769,7 @@ impl TmuxWorkspace {
             ui.weak("Connection closed. Reconnect, then run tmux -CC attach to restore this workspace.");
         }
         if let Some(window_index) = self.windows.iter().position(|window| Some(window.id) == self.active_window) {
-            self.show_window(ui, window_index, preferences, focused, accepting_input, &mut clipboard_output);
+            self.show_window(ui, window_index, preferences, focused, accepting_input, erase, &mut clipboard_output);
         } else if self.connected {
             ui.weak("Loading tmux windows…");
         }
@@ -778,7 +824,7 @@ impl TmuxWorkspace {
     }
 
     fn show_window(&mut self, ui: &mut egui::Ui, index: usize, preferences: &NativePreferences, focused: bool,
-        accepting_input: bool, clipboard_output: &mut impl FnMut(&[egui_xterm::TerminalEvent])) {
+        accepting_input: bool, erase: char, clipboard_output: &mut impl FnMut(&[egui_xterm::TerminalEvent])) {
         let window = &self.windows[index];
         let grid = window.visible.grid;
         let rect = ui.available_rect_before_wrap();
@@ -805,6 +851,9 @@ impl TmuxWorkspace {
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             child.set_clip_rect(ui.clip_rect().intersect(rect));
+            if focused && pane.focus.is_some_and(|id| child.memory(|memory| memory.has_focus(id))) {
+                apply_backspace(child.ctx(), erase);
+            }
             let mut config = pane.runtime.config().clone();
             pane.search.prepare(&mut pane.runtime);
             let rendered = pane.semantic.show(&mut child, &mut pane.runtime, &mut config, preferences.theme);
@@ -859,7 +908,10 @@ impl TmuxWorkspace {
             }
         }
         for (pane, bytes) in writes {
-            self.input(pane, bytes);
+            let text = focused.then(|| String::from_utf8_lossy(&bytes).into_owned());
+            if self.input(pane, bytes) {
+                if let Some(text) = text { self.note_sender_input(pane, &text); }
+            }
         }
         for (pane, direction, cells) in divider_commands {
             self.command(format!("resize-pane -t %{pane} -{direction} {cells}"));

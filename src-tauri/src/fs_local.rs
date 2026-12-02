@@ -356,7 +356,6 @@ pub fn remove(path: &str, is_dir: bool) -> Result<()> {
 struct CopyJob {
     source: PathBuf,
     target: PathBuf,
-    size: u64,
 }
 
 /// Everything a copy needs to know before the first byte moves.
@@ -408,6 +407,10 @@ fn copy_into_inner(
         .ok_or_else(|| AppError::new(format!("{} has no name to copy under", source.display())))?
         .to_owned();
     let target = safe_local_child(&destination, &name)?;
+    if same_path(&source, &target) {
+        ProgressReporter::begin(progress, 0).finish(0);
+        return Ok(LocalCopySummary { files: 0, skipped: 1 });
+    }
     if let (Ok(from), Ok(into)) = (
         std::fs::canonicalize(&source),
         std::fs::canonicalize(&destination),
@@ -436,7 +439,6 @@ fn plan_copy(source: &Path, target: &Path) -> Result<CopyPlan> {
             files: vec![CopyJob {
                 source: source.to_path_buf(),
                 target: target.to_path_buf(),
-                size: root.len(),
             }],
         });
     }
@@ -486,7 +488,6 @@ fn plan_copy(source: &Path, target: &Path) -> Result<CopyPlan> {
                 plan.files.push(CopyJob {
                     source: child.path(),
                     target: target_child,
-                    size: metadata.len(),
                 });
             }
         }
@@ -514,11 +515,12 @@ fn run_copy(
             summary.skipped += 1;
         } else {
             validate_local_file_target(&job.target)?;
-            copied += copy_file_cancellable(&job.source, &job.target, cancel)?;
+            copy_file_cancellable(&job.source, &job.target, cancel, |bytes| {
+                copied += bytes;
+                reporter.update(copied);
+            })?;
             summary.files += 1;
         }
-        copied += job.size;
-        reporter.update(copied);
     }
     reporter.finish(copied);
     Ok(summary)
@@ -526,12 +528,16 @@ fn run_copy(
 
 const COPY_CHUNK_SIZE: usize = 64 * 1024;
 
-fn copy_file_cancellable(source: &Path, target: &Path, cancel: Option<&CancelFlag>) -> Result<u64> {
+fn copy_file_cancellable(
+    source: &Path,
+    target: &Path,
+    cancel: Option<&CancelFlag>,
+    mut on_bytes: impl FnMut(u64),
+) -> Result<()> {
     let mut input = File::open(source)?;
     let permissions = input.metadata()?.permissions();
     let (temporary, mut output) = LocalDownloadTemp::create(target)?;
     let mut buffer = [0u8; COPY_CHUNK_SIZE];
-    let mut copied = 0u64;
     loop {
         if let Some(cancel) = cancel {
             cancel.check()?;
@@ -541,7 +547,7 @@ fn copy_file_cancellable(source: &Path, target: &Path, cancel: Option<&CancelFla
             break;
         }
         output.write_all(&buffer[..read])?;
-        copied += read as u64;
+        on_bytes(read as u64);
     }
     if let Some(cancel) = cancel {
         cancel.check()?;
@@ -554,7 +560,7 @@ fn copy_file_cancellable(source: &Path, target: &Path, cancel: Option<&CancelFla
     }
     temporary.commit(target)?;
     std::fs::set_permissions(target, permissions)?;
-    Ok(copied)
+    Ok(())
 }
 
 /// Whether two paths name the same existing file. A target that does not

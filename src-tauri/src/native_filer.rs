@@ -60,6 +60,113 @@ impl FileTypeahead {
     pub(crate) fn reset(&mut self) { self.prefix.clear(); }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferKind {
+    Upload,
+    Download,
+    Sync,
+    Copy,
+    Stage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransferStatus {
+    Running,
+    Complete,
+    Error,
+    Cancelled,
+}
+
+pub(crate) struct FilerTransfer {
+    pub kind: TransferKind,
+    pub name: String,
+    pub transferred: u64,
+    pub total: u64,
+    pub bytes_per_second: u64,
+    pub status: TransferStatus,
+    pub cancellable: bool,
+}
+
+impl FilerTransfer {
+    fn label(&self, chinese: bool) -> &'static str {
+        use TransferKind::*;
+        use TransferStatus::*;
+        let (en, zh) = match (self.kind, self.status) {
+            (Upload, Running) => ("Uploading", "正在上传"),
+            (Upload, Complete) => ("Upload complete", "上传完成"),
+            (Upload, Error) => ("Upload failed", "上传失败"),
+            (Upload, Cancelled) => ("Upload cancelled", "已取消上传"),
+            (Download, Running) => ("Downloading", "正在下载"),
+            (Download, Complete) => ("Download complete", "下载完成"),
+            (Download, Error) => ("Download failed", "下载失败"),
+            (Download, Cancelled) => ("Download cancelled", "已取消下载"),
+            (Sync, Running) => ("Syncing", "正在同步"),
+            (Sync, Complete) => ("Synced", "已同步"),
+            (Sync, Error) => ("Sync failed", "同步失败"),
+            (Sync, Cancelled) => ("Sync cancelled", "已取消同步"),
+            (Copy, Running) => ("Copying", "正在复制"),
+            (Copy, Complete) => ("Copy complete", "复制完成"),
+            (Copy, Error) => ("Copy failed", "复制失败"),
+            (Copy, Cancelled) => ("Copy cancelled", "已取消复制"),
+            (Stage, Running) => ("Preparing to drag", "正在准备拖动"),
+            (Stage, Complete) => ("Ready to drop", "可以放置"),
+            (Stage, Error) => ("Could not prepare the drag", "无法准备拖动操作"),
+            (Stage, Cancelled) => ("Drag cancelled", "已取消拖动"),
+        };
+        if chinese { zh } else { en }
+    }
+
+    fn show(&self, ui: &mut egui::Ui) -> bool {
+        let chinese = chrome::is_chinese(ui.ctx());
+        let running = self.status == TransferStatus::Running;
+        let fraction = if self.status == TransferStatus::Complete {
+            Some(1.0)
+        } else if self.total > 0 {
+            Some((self.transferred as f32 / self.total as f32).min(1.0))
+        } else {
+            None
+        };
+        let mut cancelled = false;
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if running && self.cancellable {
+                    cancelled = chrome::action(ui, Icon::Close, chrome::tr(ui.ctx(), "Cancel transfer"), true).clicked();
+                }
+                let value = match self.status {
+                    TransferStatus::Error => if chinese { "失败" } else { "Failed" }.to_owned(),
+                    TransferStatus::Cancelled => if chinese { "已取消" } else { "Cancelled" }.to_owned(),
+                    _ => fraction.map_or_else(|| format_bytes(self.transferred), |fraction| format!("{:.0}%", fraction * 100.0)),
+                };
+                ui.small(value);
+                let name = format!("{}: {}", self.label(chinese), self.name);
+                ui.add(egui::Label::new(&name).truncate()).on_hover_text(name);
+            });
+        });
+        let fill = match self.status {
+            TransferStatus::Error => ui.visuals().error_fg_color,
+            TransferStatus::Cancelled => ui.visuals().weak_text_color(),
+            _ => ui.visuals().selection.bg_fill,
+        };
+        ui.add(egui::ProgressBar::new(fraction.unwrap_or(0.0)).fill(fill)
+            .animate(running && fraction.is_none()).desired_height(5.0));
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            let mut bytes = format_bytes(self.transferred);
+            if self.total > 0 {
+                bytes.push_str(" / ");
+                bytes.push_str(&format_bytes(self.total));
+            }
+            ui.small(bytes);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.small(format!("{}/s", format_bytes(self.bytes_per_second)))
+                    .on_hover_text(if chinese { "传输速度" } else { "Transfer speed" });
+            });
+        });
+        cancelled
+    }
+}
+
 /// Operations the owner of the panel can carry out against its file service.
 pub enum NativeFilerAction {
     Navigate(String),
@@ -146,7 +253,7 @@ impl NativeFilerPanel {
     }
 
     /// Draws the panel and returns at most one requested backend operation.
-    pub fn show(
+    pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
         current_path: &str,
@@ -154,7 +261,7 @@ impl NativeFilerPanel {
         loading: bool,
         offline: bool,
         error: Option<&str>,
-        progress: Option<(u64, u64)>,
+        transfer: Option<&FilerTransfer>,
         directory_sizes: Option<&HashMap<String, CachedDirectorySize>>,
         calculating_size: bool,
         open_with_apps: &[PathBuf],
@@ -169,7 +276,9 @@ impl NativeFilerPanel {
             self.name_dialog = None;
         }
         let mut action = None;
-        let busy = offline || loading || progress.is_some();
+        let busy = offline || loading || transfer.is_some_and(|transfer| {
+            transfer.status == TransferStatus::Running && transfer.kind != TransferKind::Sync
+        });
         let has_path = !current_path.is_empty();
         let drives_root = current_path == "This PC";
         let writable = has_path && !drives_root && !busy;
@@ -293,7 +402,7 @@ impl NativeFilerPanel {
                     ui.set_min_width(208.0);
                     for (label, path) in breadcrumbs(current_path) {
                         let label = if drives_root && path == current_path { t("This PC") } else { &label };
-                        if menu_action(ui, label, true) {
+                        if menu_action(ui, label, !busy) {
                             action = Some(NativeFilerAction::Navigate(path));
                         }
                     }
@@ -312,7 +421,7 @@ impl NativeFilerPanel {
                 ui.horizontal(|ui| { ui.spinner(); ui.weak(t("Calculating size…")); });
             }
 
-            let footer_height = if progress.is_some() { 53.0 } else { 25.0 };
+            let footer_height = if transfer.is_some() { 53.0 } else { 25.0 };
             let list_height = (ui.available_height() - footer_height - 4.0).max(0.0);
             let list_id = ui.make_persistent_id("native-filer-list-focus");
             egui::ScrollArea::vertical().id_salt("native-filer-entries")
@@ -445,18 +554,8 @@ impl NativeFilerPanel {
                         }
                     });
             ui.separator();
-            if let Some((transferred, total)) = progress {
-                ui.horizontal(|ui| {
-                    ui.add_space(6.0);
-                    ui.weak(t("Transfer"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if chrome::action(ui, Icon::Close, t("Cancel transfer"), true).clicked() { action = Some(NativeFilerAction::Cancel); }
-                        ui.small(if total > 0 { format!("{} / {}", format_bytes(transferred), format_bytes(total)) }
-                            else { if chrome::is_chinese(ui.ctx()) { format!("已传输 {}", format_bytes(transferred)) } else { format!("{} transferred", format_bytes(transferred)) } });
-                    });
-                });
-                let fraction = if total == 0 { 0.0 } else { (transferred as f32 / total as f32).min(1.0) };
-                ui.add(egui::ProgressBar::new(fraction).animate(total == 0).desired_height(5.0));
+            if let Some(transfer) = transfer {
+                if transfer.show(ui) { action = Some(NativeFilerAction::Cancel); }
             } else if listing.is_some() {
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);

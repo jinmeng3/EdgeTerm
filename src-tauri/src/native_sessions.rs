@@ -5,6 +5,21 @@ use eframe::egui;
 use crate::model::{AuthKind, SerialPortDesc, SessionGroup, SessionKind, SessionProfile};
 use crate::native_panel_style::{self as chrome, Icon, ROW_HEIGHT};
 
+const DEFAULT_ENCODING: &str = "utf-8";
+const TERMINAL_ENCODINGS: [(&str, &str); 10] = [
+    (DEFAULT_ENCODING, "UTF-8"),
+    ("gb18030", "GB18030 — Chinese (Simplified)"),
+    ("gbk", "GBK — Chinese (Simplified)"),
+    ("big5", "Big5 — Chinese (Traditional)"),
+    ("shift_jis", "Shift_JIS — Japanese"),
+    ("euc-jp", "EUC-JP — Japanese"),
+    ("euc-kr", "EUC-KR — Korean"),
+    ("windows-1252", "Windows-1252 / ISO-8859-1 — Western"),
+    ("windows-1251", "Windows-1251 — Cyrillic"),
+    ("koi8-r", "KOI8-R — Cyrillic"),
+];
+const LOCALE_SUGGESTIONS: [&str; 3] = ["en_US.UTF-8", "C.UTF-8", "zh_CN.UTF-8"];
+
 /// Operations the host applies to its session store or connection layer.
 #[derive(Debug, Clone)]
 pub enum NativeSessionAction {
@@ -632,10 +647,9 @@ fn group_picker(ui: &mut egui::Ui, id: impl egui::AsIdSalt, parent: &mut Option<
 
 
 fn validation_error(profile: &SessionProfile) -> Option<&'static str> {
-    if profile.locale.as_deref().is_some_and(|locale| {
+    if supports_locale(profile.kind) && profile.locale.as_deref().is_some_and(|locale| {
         let locale = locale.trim();
-        !locale.is_empty() && (!locale.as_bytes()[0].is_ascii_alphabetic()
-            || !locale.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.@-".contains(&c)))
+        !locale.is_empty() && !crate::session::locale::is_locale_name(locale)
     }) { return Some("Enter a locale name such as en_US.UTF-8 or C.UTF-8."); }
     if profile.kind == SessionKind::Serial && profile.baud_rate == Some(0) {
         return Some("Enter a positive baud rate.");
@@ -661,7 +675,84 @@ fn final_profile(mut profile: SessionProfile) -> SessionProfile {
             kind => profile.host.clone().unwrap_or_else(|| kind_label(kind).to_owned()),
         };
     }
+    if is_terminal(profile.kind) {
+        let encoding = encoding_label(&profile.encoding);
+        profile.encoding = (!encoding.eq_ignore_ascii_case(DEFAULT_ENCODING))
+            .then(|| encoding.to_ascii_lowercase());
+    } else {
+        profile.encoding = None;
+        profile.backspace = None;
+        profile.record = false;
+        profile.record_dir = None;
+    }
+    profile.locale = profile.locale.filter(|_| supports_locale(profile.kind))
+        .and_then(|locale| {
+            let locale = locale.trim();
+            (!locale.is_empty()).then(|| locale.to_owned())
+        });
     profile
+}
+
+fn is_terminal(kind: SessionKind) -> bool {
+    !matches!(kind, SessionKind::Ftp | SessionKind::Sftp)
+}
+
+fn supports_locale(kind: SessionKind) -> bool {
+    matches!(kind, SessionKind::Local | SessionKind::Ssh)
+}
+
+fn encoding_label(encoding: &Option<String>) -> &str {
+    encoding.as_deref().map(str::trim).filter(|label| !label.is_empty()).unwrap_or(DEFAULT_ENCODING)
+}
+
+fn encoding_picker(ui: &mut egui::Ui, encoding: &mut Option<String>) {
+    let label = encoding_label(encoding);
+    let known = TERMINAL_ENCODINGS.iter().find(|(key, _)| label.eq_ignore_ascii_case(key));
+    let selected = known.map_or(label, |(_, name)| name);
+    let mut choice = None;
+    egui::ComboBox::from_id_salt("native-session-encoding")
+        .width(ui.available_width())
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            if known.is_none() && ui.selectable_label(true, label).clicked() {
+                ui.close();
+            }
+            for (key, name) in TERMINAL_ENCODINGS {
+                if ui.selectable_label(label.eq_ignore_ascii_case(key), name).clicked() {
+                    choice = Some(key);
+                    ui.close();
+                }
+            }
+        });
+    if let Some(key) = choice {
+        *encoding = (key != DEFAULT_ENCODING).then(|| key.to_owned());
+    }
+}
+
+fn locale_picker(ui: &mut egui::Ui, locale: &mut Option<String>) {
+    let automatic = chrome::tr(ui.ctx(), "Automatic");
+    let mut text = locale.take().unwrap_or_default();
+    ui.horizontal(|ui| {
+        let button_width = 26.0;
+        let width = (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(1.0);
+        ui.add_sized([width, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut text)
+            .hint_text(automatic));
+        let menu = ui.add_sized([button_width, ui.spacing().interact_size.y], egui::Button::new("▾"));
+        egui::Popup::from_toggle_button_response(&menu).show(|ui| {
+            if ui.selectable_label(text.trim().is_empty(), automatic).clicked() {
+                text.clear();
+                ui.close();
+            }
+            for suggestion in LOCALE_SUGGESTIONS {
+                if ui.selectable_label(text.trim() == suggestion, suggestion).clicked() {
+                    text.clear();
+                    text.push_str(suggestion);
+                    ui.close();
+                }
+            }
+        });
+    });
+    *locale = (!text.is_empty()).then_some(text);
 }
 
 
@@ -793,12 +884,19 @@ fn edit_profile(
         }
     }
 
+    if !is_terminal(profile.kind) {
+        return;
+    }
     ui.add_space(14.0);
     card(ui, |ui| {
         card_header(ui, t("Terminal options"), t("Encoding and recording"));
-        two_col(ui,
-            |ui| field(ui, "Encoding", |ui| optional_text_inline(ui, &mut profile.encoding)),
-            |ui| field(ui, "Locale (LANG)", |ui| optional_text_inline(ui, &mut profile.locale)));
+        if supports_locale(profile.kind) {
+            two_col(ui,
+                |ui| field(ui, "Encoding", |ui| encoding_picker(ui, &mut profile.encoding)),
+                |ui| field(ui, "Locale (LANG)", |ui| locale_picker(ui, &mut profile.locale)));
+        } else {
+            field(ui, "Encoding", |ui| encoding_picker(ui, &mut profile.encoding));
+        }
         field(ui, "Backspace", |ui| {
             let selected = match profile.backspace.as_deref() {
                 Some("controlH") => t("Ctrl-H"), _ => t("Delete (^?)"),

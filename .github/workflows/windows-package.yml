@@ -20,40 +20,28 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
-
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install NSIS
+        run: choco install nsis --no-progress -y
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
 
-      - name: Install frontend dependencies
-        run: npm ci
+      - name: Install Cargo Packager
+        run: cargo install cargo-packager --locked
 
-      - name: Remove stale bundle outputs
-        shell: bash
-        run: |
-          node -e "require('node:fs').rmSync('src-tauri/target/release/bundle', { recursive: true, force: true })"
-
-      - name: Build Windows NSIS installer
-        run: bun run tauri:build:nsis
+      - name: Build native Windows installer
+        working-directory: src-tauri
+        run: cargo packager --release --config Packager.toml
 
       - name: Upload NSIS installer
         uses: actions/upload-artifact@v7
         with:
           name: EdgeTerm-${{ github.ref_name }}-windows-x64-nsis
-          path: dist/EdgeTerm_*_x64-setup.exe
+          path: src-tauri/target/release/bundle/nsis/EdgeTerm_*_x64-setup.exe
           if-no-files-found: error
           retention-days: 14

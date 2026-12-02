@@ -1,0 +1,9 @@
+name = "edgeterm"
+product-name = "EdgeTerm"
+identifier = "com.edgeterm.app"
+description = "A lightweight native terminal, SSH, FTP and serial client"
+formats = ["nsis", "app", "dmg", "deb", "appimage"]
+out-dir = "target/release/bundle"
+binaries-dir = "target/release"
+binaries = [{ path = "edgeterm", main = true }]
+icons = ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"]

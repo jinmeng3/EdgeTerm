@@ -1,0 +1,5 @@
+assets = [
+  { source = "target/release/edgeterm", dest = "/usr/bin/edgeterm", mode = "755" },
+  { source = "edgeterm.desktop", dest = "/usr/share/applications/edgeterm.desktop", mode = "644" },
+  { source = "icons/icon.png", dest = "/usr/share/icons/hicolor/128x128/apps/edgeterm.png", mode = "644" },
+]

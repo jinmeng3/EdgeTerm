@@ -33,7 +33,7 @@ use crate::session::{
 use crate::store::{Store, WindowGeometry};
 
 #[path = "native_command.rs"]
-mod command;
+pub(crate) mod command;
 #[path = "native_completion.rs"]
 mod completion;
 #[path = "native_docks.rs"]
@@ -180,6 +180,9 @@ struct NativeTerminal {
     channels: TerminalChannels,
     info: SessionInfo,
     profile: SessionProfile,
+    tab_number: usize,
+    tab_ordinal: usize,
+    activity: command::CommandActivity,
     tmux: TmuxWorkspace,
     interaction: terminal::TerminalInteraction,
     decoder: Option<encoding_rs::Decoder>,
@@ -686,14 +689,17 @@ impl NativeApp {
         }
     }
 
-    fn send_terminal_input(&mut self, id: &str, text: &str) -> crate::error::Result<()> {
+    fn send_sender_input(&mut self, id: &str, target: command::SenderTarget, text: &str) -> crate::error::Result<()> {
         if self.xmodem.contains_key(id) || self.zmodem.get(id).is_some_and(ZmodemBridge::is_active) {
             return Err(crate::error::AppError::new("A terminal file transfer is in progress"));
         }
-        if self.terminals.get_mut(id).is_some_and(|session| session.tmux.send_input(text.as_bytes())) {
-            return Ok(());
+        let session = self.terminals.get_mut(id).filter(|session| session.connection == Connection::Connected)
+            .ok_or_else(|| crate::error::AppError::new("The target session is disconnected"))?;
+        match target {
+            command::SenderTarget::Tmux(pane) => session.tmux.send_target_input(pane, text.as_bytes()),
+            command::SenderTarget::Shell if !session.tmux.is_active() => self.state.sessions.write_text(id, text),
+            command::SenderTarget::Shell => Err(crate::error::AppError::new("The target session has entered tmux")),
         }
-        self.state.sessions.write_text(id, text)
     }
 
     fn start_new_session(&mut self) {
@@ -1643,6 +1649,7 @@ impl NativeApp {
             let tail = terminal.tmux.transport_closed();
             terminal.advance_output(&tail, true);
             terminal.interaction.prompt = None;
+            terminal.activity = command::CommandActivity::default();
             terminal.connection = Connection::Closed;
             terminal.events = None;
             terminal.status = status.clone();
@@ -1845,13 +1852,9 @@ impl NativeApp {
                 Command::RevealCwd => self.reveal_active_cwd(),
                 Command::PrevTab | Command::NextTab => self.cycle_session(if command == Command::NextTab { 1 } else { -1 }),
                 Command::Tab(number) => {
-                    if let Some(id) = self
-                        .terminal_order
-                        .get(usize::from(number.saturating_sub(1)))
-                        .cloned()
-                    {
-                        self.activate_session(&id);
-                    }
+                    let target = self.terminals.values().find(|session| session.tab_number == usize::from(number))
+                        .map(|session| session.info.id.clone());
+                    if let Some(id) = target { self.activate_session(&id); }
                 }
                 Command::PanelSessions => {
                     self.preferences.panels.sessions = !self.preferences.panels.sessions;
@@ -2061,12 +2064,15 @@ impl NativeApp {
                     self.notice = Some(format!("tmux input failed: {error}"));
                 }
             }
+            let active = self.active.as_deref() == Some(id.as_str());
             while let Ok(bytes) = terminal.channels.try_recv_input() {
                 if self.xmodem.contains_key(id) || self.zmodem.get(id).is_some_and(ZmodemBridge::is_active)
                     || terminal.tmux.is_active() || terminal.connection != Connection::Connected { continue; }
                 let text = String::from_utf8_lossy(&bytes);
                 if let Err(error) = self.state.sessions.write_text(id, &text) {
                     self.notice = Some(format!("Input failed: {error}"));
+                } else if active {
+                    terminal.activity.note_input(terminal.runtime.terminal(), &text);
                 }
             }
         }
@@ -2387,6 +2393,7 @@ impl eframe::App for NativeApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.poll_messages();
         let ctx = ui.ctx().clone();
+        self.update_command_activity();
         let use_zh = self.preferences.language.starts_with("zh");
         crate::native_panel_style::set_chinese(&ctx, use_zh);
         let tr = |en, zh| if use_zh { zh } else { en };
@@ -3363,11 +3370,21 @@ impl NativeApp {
         let config = self.terminal_config();
         let info = crate::session::make_info(&id, &profile);
         let is_file_session = matches!(info.kind, crate::model::SessionKind::Ftp | crate::model::SessionKind::Sftp);
+        let key = info.profile_id.as_deref().unwrap_or(&info.name);
+        let used_numbers: std::collections::HashSet<_> = self.terminals.values().map(|session| session.tab_number).collect();
+        let used_ordinals: std::collections::HashSet<_> = self.terminals.values()
+            .filter(|session| session.info.profile_id.as_deref().unwrap_or(&session.info.name) == key)
+            .map(|session| session.tab_ordinal).collect();
+        let tab_number = (1..).find(|number| !used_numbers.contains(number)).unwrap();
+        let tab_ordinal = (0..).find(|ordinal| !used_ordinals.contains(ordinal)).unwrap();
         self.terminals.insert(id.clone(), NativeTerminal {
             runtime: TerminalRuntime::with_config(input, config.clone()),
             channels,
             info,
             profile,
+            tab_number,
+            tab_ordinal,
+            activity: command::CommandActivity::default(),
             tmux: TmuxWorkspace::default(),
             interaction: terminal::TerminalInteraction::default(),
             decoder: None,
@@ -3392,6 +3409,7 @@ impl NativeApp {
         terminal.status = "Connecting…".into();
         terminal.grid_size = (0, 0);
         terminal.decoder = (encoding != encoding_rs::UTF_8).then(|| encoding.new_decoder_without_bom_handling());
+        terminal.activity = command::CommandActivity::default();
         terminal.tmux.reset();
         let (events, receiver) = tokio_mpsc::unbounded_channel();
         terminal.events = Some(receiver);

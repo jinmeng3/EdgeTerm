@@ -1,0 +1,14 @@
+{
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUyRDIyMjU3QUVFRERCMEEKUldRSzIrMnVWeUxTNHZOMDRiSHZ1emxkdHQ0cG8yeHFhNWNSZkJxQU1wMEQzdW4xTTZRQ3FGTlAK",
+      "endpoints": [
+        "https://github.com/jinmeng3/EdgeTerm/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

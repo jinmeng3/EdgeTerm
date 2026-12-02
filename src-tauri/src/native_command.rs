@@ -4,19 +4,30 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui_xterm::Terminal;
 
-use super::NativeApp;
+use super::{Connection, NativeApp, NativeTerminal};
 use crate::model::LineEnding;
 use crate::native_zmodem::ZmodemBridge;
 
+#[path = "native_command_activity.rs"]
+mod activity;
+pub(crate) use activity::{ActivityKind, CommandActivity};
+
 const LINE_GAP: Duration = Duration::from_millis(100);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+pub(super) enum SenderTarget {
+    Shell,
+    Tmux(u32),
+}
 
 pub(super) struct SenderRun {
     units: Arc<[String]>,
     next: usize,
     remaining: usize,
     ending: &'static str,
-    wait: Option<(Instant, Option<Prompt>)>,
+    target: SenderTarget,
+    wait: Option<(Instant, Option<u64>)>,
 }
 
 struct Prompt {
@@ -39,10 +50,29 @@ impl Prompt {
 }
 
 pub(super) fn cursor_line(terminal: &Terminal) -> Option<(u64, String)> {
-    if terminal.active_modes().alt_screen || terminal.display_offset() != 0 { return None; }
-    let (row, _) = terminal.cursor_pos();
-    let marker = terminal.grid().live_viewport_to_abs(usize::from(row)).0;
-    Some((marker, terminal.visible_line_text(row)?))
+    if terminal.active_modes().alt_screen { return None; }
+    let (col, row) = terminal.cursor_pos();
+    let grid = terminal.grid();
+    let last = grid.history_len() + usize::from(row);
+    let mut first = last;
+    while first > 0 && grid.row_by_buf(first - 1).is_some_and(|row| row.soft_wrapped()) {
+        first -= 1;
+    }
+    let marker = grid.oldest_abs_line().0 + first as u64;
+    let mut text = String::new();
+    for index in first..=last {
+        let line = grid.row_by_buf(index)?;
+        let len = if index == last { line.len().min(usize::from(col)) } else { line.len() };
+        for cell in &line.cells()[..len] {
+            if cell.is_wide_spacer() || cell.is_wrap_spacer() || cell.is_sized_spacer() { continue; }
+            if let Some(extra) = grid.cell_extra(cell.extra_id) {
+                extra.write_grapheme(cell.codepoint, &mut text);
+            } else {
+                text.push(cell.codepoint);
+            }
+        }
+    }
+    Some((marker, text))
 }
 
 pub(super) fn prompt_end(line: &str) -> Option<usize> {
@@ -67,17 +97,18 @@ impl NativeApp {
         let ending = match ending { LineEnding::None => "", LineEnding::Lf => "\n", LineEnding::Crlf => "\r\n" };
         let mut skipped = 0;
         for id in session_ids {
-            if self.sender_runs.contains_key(&id) || !self.terminals.get(&id).is_some_and(|session| {
-                session.connection == super::Connection::Connected
-                    && !matches!(session.info.kind, crate::model::SessionKind::Ftp | crate::model::SessionKind::Sftp)
-            }) || self.xmodem.contains_key(&id)
-                || self.zmodem.get(&id).is_some_and(ZmodemBridge::is_active)
-            {
-                skipped += 1;
-                continue;
-            }
+            let target = self.terminals.get(&id).filter(|session| {
+                session.connection == Connection::Connected && session.files.is_none()
+            }).and_then(|session| {
+                if session.tmux.is_active() { session.tmux.sender_pane().map(SenderTarget::Tmux) }
+                else { Some(SenderTarget::Shell) }
+            });
+            let Some(target) = target.filter(|_| !self.sender_runs.contains_key(&id)
+                && !self.xmodem.contains_key(&id)
+                && !self.zmodem.get(&id).is_some_and(ZmodemBridge::is_active))
+            else { skipped += 1; continue; };
             self.sender_runs.insert(id, SenderRun { next: 0, remaining: units.len() * usize::from(repeat),
-                units: Arc::clone(&units), ending, wait: None });
+                units: Arc::clone(&units), ending, target, wait: None });
         }
         if skipped > 0 { self.notice = Some(format!("Sender skipped {skipped} unavailable or busy sessions")); }
     }
@@ -88,35 +119,70 @@ impl NativeApp {
         let mut jobs = std::mem::take(&mut self.sender_runs);
         jobs.retain(|id, job| {
             let Some(session) = self.terminals.get(id) else { return false; };
-            let tracked_terminal = (!session.tmux.is_active()).then(|| session.runtime.terminal());
-            if let Some((deadline, prompt)) = &job.wait {
-                if now < *deadline && !prompt.as_ref().zip(tracked_terminal).is_some_and(|(prompt, terminal)| prompt.returned(terminal)) {
-                    let delay = deadline.duration_since(now);
-                    ctx.request_repaint_after(if prompt.is_some() { delay.min(LINE_GAP) } else { delay });
+            let activity = match job.target {
+                SenderTarget::Tmux(pane) => session.tmux.pane_activity(pane),
+                SenderTarget::Shell if !session.tmux.is_active() => Some(&session.activity),
+                SenderTarget::Shell => None,
+            };
+            let Some(activity) = activity else {
+                self.notice = Some("Sender stopped because the target terminal changed or closed".into());
+                return false;
+            };
+            if let Some((deadline, completion)) = job.wait {
+                if now < deadline && completion.is_none_or(|value| value == activity.completion()) {
+                    ctx.request_repaint_after(deadline.duration_since(now));
                     return true;
                 }
             }
-            let prompt = if job.ending.is_empty() { None } else { tracked_terminal.and_then(Prompt::current) };
             let command = &job.units[job.next];
             let host = format!("{}:{}", session.info.protocol, session.info.address);
             let mut payload = String::with_capacity(command.len() + job.ending.len());
             payload.push_str(command);
             payload.push_str(job.ending);
-            if let Err(error) = self.send_terminal_input(id, &payload) {
+            if let Err(error) = self.send_sender_input(id, job.target, &payload) {
                 self.notice = Some(format!("Sender action failed: {error}"));
                 return false;
             }
+            let session = self.terminals.get_mut(id).unwrap();
+            let completion = if job.ending.is_empty() {
+                match job.target {
+                    SenderTarget::Shell => session.activity.note_input(session.runtime.terminal(), command),
+                    SenderTarget::Tmux(pane) => session.tmux.note_sender_input(pane, command),
+                }
+                None
+            } else {
+                match job.target {
+                    SenderTarget::Shell => session.activity.start_sender(session.runtime.terminal(), command),
+                    SenderTarget::Tmux(pane) => session.tmux.start_sender_activity(pane, command),
+                }
+            };
             if let Err(error) = self.state.store.record_command(command, &host) {
                 self.notice = Some(format!("Could not record command history: {error}"));
             }
             job.remaining -= 1;
             if job.remaining == 0 { return false; }
             job.next = (job.next + 1) % job.units.len();
-            let delay = if prompt.is_some() { PROMPT_TIMEOUT } else { LINE_GAP };
-            job.wait = Some((now + delay, prompt));
+            let delay = if completion.is_some() { PROMPT_TIMEOUT } else { LINE_GAP };
+            job.wait = Some((now + delay, completion));
             ctx.request_repaint_after(LINE_GAP);
             true
         });
         self.sender_runs = jobs;
+    }
+
+    pub(super) fn update_command_activity(&mut self) {
+        let now = Instant::now();
+        for (id, session) in &mut self.terminals {
+            let active = self.active.as_deref() == Some(id.as_str());
+            session.activity.update(now, active);
+            session.tmux.update_activity(now, active);
+        }
+    }
+}
+
+impl NativeTerminal {
+    pub(super) fn activity_status(&self) -> Option<(ActivityKind, bool)> {
+        if self.connection != Connection::Connected { return None; }
+        if self.tmux.is_active() { self.tmux.activity_status() } else { self.activity.status() }
     }
 }

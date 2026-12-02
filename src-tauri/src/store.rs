@@ -633,60 +633,49 @@ impl Store {
         if command.is_empty() || command.len() > MAX_HISTORY_COMMAND_LEN {
             return Ok(());
         }
-        {
-            let mut entries = self.command_history.lock();
-            let existing = entries
-                .iter_mut()
-                .find(|entry| entry.command == command && entry.host == host);
-            match existing {
-                Some(entry) => {
-                    entry.count = entry.count.saturating_add(1);
-                    entry.last_used = unix_millis();
-                }
-                None => {
-                    entries.push(CommandHistoryEntry {
-                        command: command.to_string(),
-                        host: host.to_string(),
-                        count: 1,
-                        last_used: unix_millis(),
-                    });
-                    if entries.len() > MAX_COMMAND_HISTORY {
-                        // Evict the least recently used entry, not the oldest
-                        // insertion: a daily-driver command must never fall out
-                        // just because it was learned early.
-                        if let Some(oldest) = entries
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_, entry)| entry.last_used)
-                            .map(|(index, _)| index)
-                        {
-                            entries.remove(oldest);
-                        }
+        let mut entries = self.command_history.lock();
+        let existing = entries.iter_mut().find(|entry| entry.command == command && entry.host == host);
+        match existing {
+            Some(entry) => {
+                entry.count = entry.count.saturating_add(1);
+                entry.last_used = unix_millis();
+            }
+            None => {
+                entries.push(CommandHistoryEntry {
+                    command: command.to_string(),
+                    host: host.to_string(),
+                    count: 1,
+                    last_used: unix_millis(),
+                });
+                if entries.len() > MAX_COMMAND_HISTORY {
+                    // Evict the least recently used entry, not the oldest
+                    // insertion: a daily-driver command can have an old entry.
+                    if let Some(oldest) = entries.iter().enumerate().min_by_key(|(_, entry)| entry.last_used) {
+                        entries.remove(oldest.0);
                     }
                 }
             }
         }
-        self.persist_command_history()
+        self.persist_command_history(entries.as_slice())
     }
 
     /// Forgets `command` on every host: suggestions are deduplicated by text,
     /// so leaving another host's copy would bring the row straight back.
-    #[cfg(test)]
     pub fn delete_command_history(&self, command: &str) -> Result<()> {
-        {
-            let mut entries = self.command_history.lock();
-            let before = entries.len();
+        let mut entries = self.command_history.lock();
+        let remaining: Vec<_> = entries.iter().filter(|entry| entry.command != command).collect();
+        if remaining.len() != entries.len() {
+            self.persist_command_history(&remaining)?;
             entries.retain(|entry| entry.command != command);
-            if entries.len() == before {
-                return Ok(());
-            }
         }
-        self.persist_command_history()
+        Ok(())
     }
 
     pub fn clear_command_history(&self) -> Result<()> {
-        self.command_history.lock().clear();
-        self.persist_command_history()
+        let mut entries = self.command_history.lock();
+        self.persist_command_history(&[] as &[CommandHistoryEntry])?;
+        entries.clear();
+        Ok(())
     }
 
     /// Everything the backend contributes to a data export: saved sessions,
@@ -851,7 +840,7 @@ impl Store {
         write_owner_only(&self.sender_commands_path, &commands)
     }
 
-    fn persist_command_history(&self) -> Result<()> {
+    fn persist_command_history(&self, entries: &(impl Serialize + ?Sized)) -> Result<()> {
         let parent = self
             .command_history_path
             .parent()
@@ -860,8 +849,14 @@ impl Store {
 
         // Compact JSON: unlike the other stores this file is rewritten on
         // every executed command, so keep the write as small as possible.
-        let entries = serde_json::to_string(&*self.command_history.lock())?;
-        write_owner_only(&self.command_history_path, &entries)
+        let contents = serde_json::to_string(entries)?;
+        let temporary = self.command_history_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let result = write_owner_only(&temporary, &contents)
+            .and_then(|()| Ok(std::fs::rename(&temporary, &self.command_history_path)?));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
     }
 }
 

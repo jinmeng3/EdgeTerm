@@ -181,20 +181,6 @@ pub async fn remove(
     Ok(())
 }
 
-pub async fn transfer(
-    state: &AppState,
-    session_id: &str,
-    direction: TransferDirection,
-    local_path: String,
-    remote_path: String,
-    directory: bool,
-    progress: TransferProgressSender,
-    transfer_id: String,
-) -> Result<()> {
-    let active = state.transfers.begin(Some(transfer_id));
-    transfer_one(state, session_id, direction, local_path, remote_path, directory, progress, active.flag()).await
-}
-
 pub(crate) async fn transfer_batch(
     state: &AppState,
     session_id: &str,
@@ -212,7 +198,7 @@ pub(crate) async fn transfer_batch(
     Ok(())
 }
 
-async fn transfer_one(
+pub(crate) async fn transfer_one(
     state: &AppState,
     session_id: &str,
     direction: TransferDirection,

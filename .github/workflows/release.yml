@@ -38,12 +38,12 @@ jobs:
         run: |
           if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
             echo "Missing repository secret TAURI_SIGNING_PRIVATE_KEY." >&2
-            echo "See the Auto Update section in README.md before publishing." >&2
+            echo "See AGENTS.md for release signing setup." >&2
             exit 1
           fi
           if [[ -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]]; then
             echo "Missing repository secret TAURI_SIGNING_PRIVATE_KEY_PASSWORD." >&2
-            echo "See the Auto Update section in README.md before publishing." >&2
+            echo "See AGENTS.md for release signing setup." >&2
             exit 1
           fi
 
@@ -177,7 +177,7 @@ jobs:
             echo "**Updater key migration:** Existing installations that trust the previous updater key cannot apply this release through the in-app updater. Install this version manually once; subsequent signed updates use the new key."
             echo
           fi
-            echo "The application checks this release for signed updates automatically. Download the installer matching your operating system and CPU architecture for a manual installation."
+            echo "The application checks for signed updates when requested from File > Check for Updates. Windows x64 portable copies can install in place; all other formats require a manual download and installation from this release."
             echo
             echo "No installation needed: the Windows portable ZIP and single-file portable EXE run directly. The EXE creates an adjacent data directory on first launch to keep its configuration portable; Linux AppImages run in place as well."
           } > release-notes.md
@@ -211,16 +211,16 @@ jobs:
         include:
           - name: Linux x64
             platform: ubuntu-22.04
-            bundle_args: --bundles appimage,deb,rpm
+            package_formats: appimage,deb
           - name: Linux ARM64
             platform: ubuntu-22.04-arm
-            bundle_args: --bundles appimage,deb,rpm
+            package_formats: appimage,deb
           - name: Windows x64
             platform: windows-2022
-            bundle_args: --bundles nsis
+            package_formats: nsis
           - name: macOS Apple Silicon
             platform: macos-15
-            bundle_args: --bundles app,dmg
+            package_formats: app,dmg
 
     steps:
       - name: Check out repository
@@ -264,23 +264,19 @@ jobs:
 
           run_apt update
           run_apt install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
             libudev-dev \
             patchelf \
             xdg-utils
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
+      - name: Install NSIS
+        if: matrix.platform == 'windows-2022'
+        run: choco install nsis --no-progress -y
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -290,32 +286,82 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
 
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Remove stale bundle outputs
-        shell: bash
+      - name: Install native packaging tools
         run: |
-          node -e "require('node:fs').rmSync('src-tauri/target/release/bundle', { recursive: true, force: true })"
+          cargo install cargo-packager --locked
 
-      - name: Build and upload Tauri bundles
-        uses: tauri-apps/tauri-action@v1
+      - name: Install RPM packaging tool
+        if: startsWith(matrix.platform, 'ubuntu-')
+        run: cargo install cargo-generate-rpm --locked
+
+      - name: Build native application
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml --release
+
+      - name: Package and upload native bundles
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          releaseId: ${{ needs.prepare.outputs.release_id }}
-          tagName: ${{ needs.prepare.outputs.tag_name }}
-          releaseName: ${{ needs.prepare.outputs.release_name }}
-          releaseBody: EdgeTerm ${{ needs.prepare.outputs.app_version }} signed update.
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.bundle_args }}
-          uploadUpdaterJson: false
-          uploadUpdaterSignatures: true
-          uploadWorkflowArtifacts: true
-          workflowArtifactNamePattern: "EdgeTerm-[version]-[platform]-[arch]-[bundle]"
+          PACKAGE_FORMATS: ${{ matrix.package_formats }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd src-tauri
+          cargo packager --release --config Packager.toml --formats "$PACKAGE_FORMATS"
+          cd ..
+
+          bundle_root=src-tauri/target/release/bundle
+          assets=()
+          if [[ "$PLATFORM" == ubuntu-* ]]; then
+            (cd src-tauri && cargo generate-rpm --metadata-overwrite=generate-rpm.toml)
+            rpm_file="$(find src-tauri/target/generate-rpm -maxdepth 1 -type f -name '*.rpm' -print -quit)"
+            if [[ -z "$rpm_file" ]]; then
+              echo "cargo-generate-rpm did not produce an RPM." >&2
+              exit 1
+            fi
+            if [[ "$PLATFORM" == ubuntu-22.04-arm ]]; then
+              rpm_name="EdgeTerm-${APP_VERSION}-1.aarch64.rpm"
+              deb_name="EdgeTerm_${APP_VERSION}_arm64.deb"
+              appimage_name="EdgeTerm_${APP_VERSION}_aarch64.AppImage"
+            else
+              rpm_name="EdgeTerm-${APP_VERSION}-1.x86_64.rpm"
+              deb_name="EdgeTerm_${APP_VERSION}_amd64.deb"
+              appimage_name="EdgeTerm_${APP_VERSION}_amd64.AppImage"
+            fi
+            cp "$rpm_file" "$rpm_name"
+            cp "$bundle_root/deb/$deb_name" "$deb_name"
+            cp "$bundle_root/appimage/$appimage_name" "$appimage_name"
+            assets+=("$rpm_name" "$deb_name" "$appimage_name")
+          elif [[ "$PLATFORM" == windows-* ]]; then
+            installer="EdgeTerm_${APP_VERSION}_x64-setup.exe"
+            cp "$bundle_root/nsis/$installer" "$installer"
+            assets+=("$installer")
+          else
+            app_dir="$(find "$bundle_root" -type d -name 'EdgeTerm.app' -print -quit)"
+            dmg_file="$(find "$bundle_root" -type f -name 'EdgeTerm_*.dmg' -print -quit)"
+            app_archive="EdgeTerm_${APP_VERSION}_aarch64.app.tar.gz"
+            dmg_name="EdgeTerm_${APP_VERSION}_aarch64.dmg"
+            tar -czf "$app_archive" -C "$(dirname "$app_dir")" "$(basename "$app_dir")"
+            cp "$dmg_file" "$dmg_name"
+            assets+=("$app_archive" "$dmg_name")
+          fi
+
+          sign_and_upload() {
+            local asset="$1"
+            cargo run --quiet --locked --release \
+              --manifest-path scripts/portable-signature-verifier/Cargo.toml -- \
+              sign "$asset" "${asset}.sig" "$APP_VERSION"
+            base64 "${asset}.sig" | tr -d '\r\n' > "${asset}.sig.base64"
+            mv "${asset}.sig.base64" "${asset}.sig"
+            gh release upload "$TAG_NAME" "$asset" "${asset}.sig" --clobber
+          }
+          for asset in "${assets[@]}"; do
+            sign_and_upload "$asset"
+          done
 
       - name: Package and upload Windows portable assets
         if: matrix.platform == 'windows-2022'
@@ -331,10 +377,8 @@ jobs:
 
           cargo build --locked --manifest-path src-tauri/Cargo.toml --release --bin portable_update_helper
 
-          # The NSIS bundle, portable zip and portable exe carry the same
-          # executable (the frontend is embedded in it). The zip includes its
-          # data directory; the single-file exe creates one on first launch.
-          # This is what switches portable copies away from %APPDATA%.
+          # The installer and portable archives use the native Rust executable.
+          # The ZIP includes its data directory to enable portable mode.
           staging=portable-staging
           rm -rf "$staging"
           mkdir -p "$staging/data"
@@ -355,20 +399,21 @@ jobs:
             echo "like an installed copy."
             echo
             echo "Notes:"
-            echo "- Requires the Microsoft Edge WebView2 runtime, preinstalled on"
-            echo "  current Windows 10 and 11. If it is missing, install it from"
-            echo "  https://developer.microsoft.com/microsoft-edge/webview2/"
             echo "- Saved passwords are encrypted with a machine-bound key, so"
             echo "  they do not decrypt on another machine; sessions and settings"
             echo "  travel fine."
-            echo "- Signed online updates download and verify a portable update."
+            echo "- Choose File > Check for Updates to download and verify a signed update."
             echo "  After EdgeTerm exits, only EdgeTerm.exe is replaced; the adjacent"
             echo "  data folder and its configuration are preserved."
           } > "$staging/README.txt"
 
           zip_name="EdgeTerm_${APP_VERSION}_x64-portable.zip"
           (cd "$staging" && 7z a -tzip "../$zip_name" EdgeTerm.exe portable_update_helper.exe README.txt data)
-          npx --no-install tauri signer sign --app-version "$APP_VERSION" "$zip_name"
+          cargo run --quiet --locked --release \
+            --manifest-path scripts/portable-signature-verifier/Cargo.toml -- \
+            sign "$zip_name" "${zip_name}.sig" "$APP_VERSION"
+          base64 "${zip_name}.sig" | tr -d '\r\n' > "${zip_name}.sig.base64"
+          mv "${zip_name}.sig.base64" "${zip_name}.sig"
           gh release upload "$TAG_NAME" "$zip_name" "${zip_name}.sig" --clobber
           gh release upload "$TAG_NAME" "$portable_exe" --clobber
 
@@ -429,7 +474,7 @@ jobs:
             --pattern "$portable_zip" \
             --dir release-check \
             --clobber
-          public_key="$(jq -er '.plugins.updater.pubkey' src-tauri/tauri.conf.json)"
+          public_key="$(jq -er '.plugins.updater.pubkey' src-tauri/native_update.json)"
           cargo run --quiet --locked --release \
             --manifest-path scripts/portable-signature-verifier/Cargo.toml \
             -- "$public_key" \

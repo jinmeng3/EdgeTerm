@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=EdgeTerm
+Comment=Native terminal, SSH, FTP and serial client
+Exec=edgeterm
+Icon=edgeterm
+Terminal=false
+Type=Application
+Categories=Development;Utility;

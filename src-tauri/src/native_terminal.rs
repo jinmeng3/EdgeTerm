@@ -10,6 +10,23 @@ use crate::native_shortcuts::{self, NativeShortcutCommand as Command};
 use crate::native_theme::Palette;
 use crate::store::Store;
 
+pub(crate) fn apply_backspace(ctx: &egui::Context, erase: char) {
+    if erase != '\x08' { return; }
+    ctx.input_mut(|input| rewrite_backspace(&mut input.events));
+}
+
+fn rewrite_backspace(events: &mut [Event]) {
+    for event in events {
+        if let Event::Key { key: egui::Key::Backspace, pressed: true, modifiers, .. } = event {
+            if modifiers.mac_cmd { continue; }
+            let mut bytes = String::with_capacity(2);
+            if modifiers.alt { bytes.push('\x1b'); }
+            bytes.push(if modifiers.ctrl { '\x7f' } else { '\x08' });
+            *event = Event::Text(bytes);
+        }
+    }
+}
+
 pub(super) fn select_all(terminal: &mut Terminal) {
     let offset = terminal.display_offset() as i32;
     let (cols, rows) = terminal.size();
@@ -280,25 +297,30 @@ fn gutter_width(ui: &egui::Ui, mode: &str, font_size: u8, line_number: u64) -> f
 }
 
 impl NativeTerminal {
+    fn erase_char(&self) -> char {
+        if self.profile.backspace.as_deref() == Some("controlH") { '\x08' } else { '\x7f' }
+    }
+
     pub(super) fn advance_output(&mut self, bytes: &[u8], ended: bool) {
         let terminal = self.runtime.terminal_mut();
         terminal.set_osc52_read_policy(self.config.osc52_read_policy);
         if let Some(decoder) = &mut self.decoder {
             let mut decoded = String::with_capacity(decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len()));
             let _ = decoder.decode_to_string(bytes, &mut decoded, ended);
-            terminal.advance(decoded.as_bytes());
-        } else if !bytes.is_empty() {
-            terminal.advance(bytes);
+            self.activity.advance(terminal, decoded.as_bytes());
+        } else {
+            self.activity.advance(terminal, bytes);
         }
     }
 
     pub(super) fn show_tmux(&mut self, ui: &mut egui::Ui, preferences: &NativePreferences,
         active: bool, accepting_input: bool) {
         let ctx = ui.ctx().clone();
+        let erase = self.erase_char();
         if active && self.tmux.has_terminal_focus(&ctx) {
             self.interaction.filter_paste(&ctx, accepting_input, preferences.paste_warning);
         }
-        self.tmux.show_in(ui, &self.config, preferences, active, accepting_input, |events| {
+        self.tmux.show_in(ui, &self.config, preferences, active, accepting_input, erase, |events| {
             self.interaction.clipboard_output(&ctx, &preferences.program_clipboard, events);
         });
     }
@@ -315,16 +337,18 @@ impl NativeTerminal {
             .min(area.width().max(0.0));
         let gutter = area.with_max_x(area.left() + gutter_width);
         let body = area.with_min_x(gutter.right());
+        let erase = self.erase_char();
         if active && self.interaction.focus.is_some_and(|id| ui.memory(|memory| memory.has_focus(id))) {
             if accepting_input && self.interaction.prompt.is_none() {
                 if let Some(text) = self.interaction.completion.interact(ui, store, &self.info,
-                    self.runtime.terminal(), preferences.suggestions_enabled)
+                    self.runtime.terminal(), preferences.suggestions_enabled, erase)
                 {
                     let _ = egui_xterm::TerminalInput::write_bytes(self.runtime.input_mut(), text.as_bytes());
                 }
             }
             self.interaction.filter_paste(ui.ctx(), accepting_input, preferences.paste_warning);
         }
+            apply_backspace(ui.ctx(), erase);
         if active { self.interaction.search.prepare(&mut self.runtime); }
         let response = ui.scope_builder(UiBuilder::new().id_salt("grid").max_rect(body), |ui| {
             ui.set_clip_rect(body);
@@ -338,7 +362,7 @@ impl NativeTerminal {
         self.interaction.clipboard_output(ui.ctx(), &preferences.program_clipboard, &response.events);
         let terminal = self.runtime.terminal();
         if active && accepting_input && preferences.suggestions_enabled {
-            if let Some(text) = self.interaction.completion.show(ui, &response, terminal, colors) {
+            if let Some(text) = self.interaction.completion.show(ui, store, &self.info, &response, terminal, colors, erase) {
                 let _ = egui_xterm::TerminalInput::write_bytes(self.runtime.input_mut(), text.as_bytes());
             }
         }
@@ -414,6 +438,30 @@ impl NativeApp {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_backspace_preserves_alt_prefix_order_and_release() {
+        let key = |pressed, modifiers| Event::Key {
+            key: egui::Key::Backspace, physical_key: None, pressed, repeat: false, modifiers,
+        };
+        let mut events = [
+            Event::Text("a".into()), key(true, egui::Modifiers::NONE),
+            key(true, egui::Modifiers::CTRL), key(true, egui::Modifiers::ALT),
+            key(true, egui::Modifiers { alt: true, ctrl: true, ..Default::default() }),
+            key(false, egui::Modifiers::NONE), key(true, egui::Modifiers::MAC_CMD),
+        ];
+        rewrite_backspace(&mut events);
+        for (event, expected) in events[..5].iter().zip(["a", "\x08", "\x7f", "\x1b\x08", "\x1b\x7f"]) {
+            assert!(matches!(event, Event::Text(value) if value == expected));
+        }
+        assert!(matches!(events[5], Event::Key { pressed: false, .. }));
+        assert!(matches!(events[6], Event::Key { pressed: true, .. }));
     }
 }
 
