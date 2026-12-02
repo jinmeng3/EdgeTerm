@@ -62,8 +62,8 @@ impl SystemFonts {
     fn symbol_fallbacks(&mut self) -> &[(FamilyId, Arc<FontData>)] {
         const LIMIT: usize = 2;
         let collection = &mut self.collection;
-        let sources = &mut self.sources;
         self.symbols.get_or_insert_with(|| {
+            let mut sources = SourceCache::default();
             let symbols_only = |name: &&String| name.starts_with("Symbols Nerd Font");
             self.names.iter().filter(symbols_only)
                 .chain(self.names.iter().filter(|name| !symbols_only(name)))
@@ -73,7 +73,7 @@ impl SystemFonts {
                     let faces = family.default_font().into_iter().chain(family.fonts().iter()
                         .enumerate().filter_map(|(index, face)| (index != default_index).then_some(face)));
                     for face in faces {
-                        let Some(data) = face.load(Some(&mut *sources)) else { continue; };
+                        let Some(data) = face.load(Some(&mut sources)) else { continue; };
                         let Some(charmap) = face.charmap_index().charmap(data.as_ref()) else { continue; };
                         // Together these identify Nerd Fonts, including custom-named patched faces.
                         if ['\u{e0a0}', '\u{f015}'].into_iter().all(|ch| charmap.map(ch).is_some_and(|id| id != 0)) {

@@ -335,9 +335,9 @@ mod tests {
     #[test]
     fn command_stops_at_the_cursor_and_anchor_counts_terminal_cells() {
         let mut terminal = Terminal::new(40, 6, Default::default());
-        terminal.advance("\r\n猫$ git status\x1b[6D".as_bytes());
+        terminal.advance("\r\nu@h:猫$ git status\x1b[6D".as_bytes());
         let (marker, line, start) = current_prompt(&terminal).unwrap();
         assert_eq!(&line[start..], "git ");
-        assert_eq!(prompt_column(&terminal, marker, start), 4);
+        assert_eq!(prompt_column(&terminal, marker, start), 8);
     }
 }
