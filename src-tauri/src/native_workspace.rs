@@ -55,6 +55,7 @@ impl NativeApp {
             .frame(egui::Frame::NONE.fill(colors.editor))
             .show(ui, |ui| {
                 let area = ui.available_rect_before_wrap();
+                let focused = ui.memory(|memory| memory.focused());
                 let layout = self.layout.layout_rects();
                 let single_pane = layout.panes.len() == 1;
                 for (pane, rect) in &layout.panes {
@@ -135,7 +136,7 @@ impl NativeApp {
                                 }
                             }
                         });
-                        if let Some(focus) = restore_focus {
+                        if let (true, Some(focus)) = (restore_focus, focused) {
                             pane_ui.memory_mut(|memory| memory.request_focus(focus));
                         }
                         if !single_pane && self.active_pane == *pane {
@@ -176,7 +177,7 @@ impl NativeApp {
     }
 
     fn show_tab_strip(&self, ui: &mut egui::Ui, area: Rect, pane: &str, colors: &Palette, use_zh: bool,
-                      action: &mut Option<WorkspaceAction>) -> Option<egui::Id> {
+                      action: &mut Option<WorkspaceAction>) -> bool {
         let tabs = self.pane_tabs.get(pane).map_or(&[][..], Vec::as_slice);
         let active = self.pane_active.get(pane);
         ui.painter().rect_filled(area, 0.0, colors.chrome);
@@ -187,12 +188,14 @@ impl NativeApp {
         let mut total_width = 0.0;
         let measured: Vec<_> = tabs.iter().enumerate().filter_map(|(index, id)| {
             let session = self.terminals.get(id)?;
-            let selected = active == Some(id);
             let number = ui.painter().layout_no_wrap(format!("{}.", session.tab_number), number_font.clone(), colors.muted);
-            let title = ui.painter().layout_no_wrap(tab_title(session).into_owned(), font.clone(),
-                if selected { colors.text } else { colors.muted });
+            let label_padding = number.size().x + 60.0;
+            let mut title = egui::text::LayoutJob::simple_singleline(
+                tab_title(session).into_owned(), font.clone(), Color32::PLACEHOLDER);
+            title.wrap = egui::text::TextWrapping::truncate_at_width((220.0 - label_padding).max(0.0));
+            let title = ui.painter().layout_job(title);
             let left = total_width;
-            total_width += (number.size().x + title.size().x + 57.0).clamp(74.0, 220.0);
+            total_width += if title.elided { 220.0 } else { (label_padding + title.size().x).clamp(74.0, 220.0) };
             Some(WorkspaceTab { index, id, session, left, right: total_width, number, title })
         }).collect();
 
@@ -212,34 +215,38 @@ impl NativeApp {
         let mut offset = state.offset.clamp(0.0, max_offset);
         if active_number != state.active_number || overflow != state.overflowing {
             if let Some(tab) = shown {
-                if tab.left < offset && tab.right <= offset + viewport_width {
+                if tab.right - tab.left > viewport_width {
+                    offset = tab.left.min(max_offset);
+                } else if tab.left < offset {
                     offset = (tab.left - padding).max(0.0);
-                } else if tab.right > offset + viewport_width && tab.left >= offset {
+                } else if tab.right > offset + viewport_width {
                     offset = (tab.right + padding - viewport_width).min(max_offset);
                 }
             }
         }
         state.active_number = active_number;
         state.overflowing = overflow;
-        let focused = ui.memory(|memory| memory.focused());
+        let time = ui.input(|input| input.time);
+        let motion = ui.style().animation_time > 0.0;
 
         let scroll = ui.scope_builder(egui::UiBuilder::new().id_salt("tabs").max_rect(tab_area), |ui| {
             ui.set_clip_rect(tab_area);
+            ui.style_mut().always_scroll_the_only_direction = true;
             egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
-                .horizontal_scroll_offset(offset).content_margin(0.0).animated(false)
+                .min_scrolled_width(0.0).horizontal_scroll_offset(offset).content_margin(0.0).animated(false)
                 .auto_shrink([false, false]).show(ui, |ui| {
                     let position = ui.input(|input| input.pointer.interact_pos()).filter(|pos| tab_area.contains(*pos));
                     let mut drag = position.and_then(|_| egui::DragAndDrop::payload::<TabDrag>(ui.ctx()));
                     let mut insert_before = None;
                     let (_, row) = ui.allocate_space(Vec2::new(total_width, tab_area.height()));
                     for tab in &measured {
-                            let WorkspaceTab { index, id, session, left, right, number, title } = tab;
-                            let selected = active == Some(*id);
+                            let WorkspaceTab { index, id, session, left, right, ref number, ref title } = *tab;
+                            let selected = active == Some(id);
                             let rect = row.with_min_x(row.left() + left).with_max_x(row.left() + right);
                             if let (Some(drag), Some(pos)) = (&drag, position) {
-                                if drag.id != **id && insert_before.is_none() && pos.x < rect.center().x {
-                                    insert_before = Some((*id, rect.left()));
+                                if drag.id != *id && insert_before.is_none() && pos.x < rect.center().x {
+                                    insert_before = Some((id, rect.left()));
                                 }
                             }
                             if !ui.is_rect_visible(rect) { continue; }
@@ -250,7 +257,6 @@ impl NativeApp {
                             let close_response = ui.interact(close, response.id.with("close"), Sense::click());
                             let activity = session.activity_status();
                             let background_activity = activity.filter(|_| !selected).map(|(_, running)| running);
-                            let time = ui.input(|input| input.time);
                             let finish_id = response.id.with("finished-at");
                             let finished_for = ui.data_mut(|data| {
                                 if background_activity == Some(false) {
@@ -260,7 +266,6 @@ impl NativeApp {
                                     None
                                 }
                             });
-                            let motion = ui.style().animation_time > 0.0;
                             let fill = if selected { colors.editor }
                                 else if let Some(elapsed) = finished_for {
                                     let flash = if motion { (1.0 - elapsed / 0.76).max(0.0).powi(3) } else { 0.0 };
@@ -289,7 +294,7 @@ impl NativeApp {
                             ui.painter().circle_filled(dot_center, 3.0, dot);
                             let title_clip = rect.with_min_x(dot_center.x + 10.0).with_max_x(close.left() - 2.0);
                             let title_color = if selected || finished_for.is_some() { colors.text } else { colors.muted };
-                            ui.painter().with_clip_rect(title_clip).galley_with_override_text_color(
+                            ui.painter().with_clip_rect(title_clip).galley(
                                 Pos2::new(title_clip.left(), rect.center().y - title.size().y / 2.0),
                                 Arc::clone(title), title_color,
                             );
@@ -298,8 +303,6 @@ impl NativeApp {
                                 ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "×",
                                     egui::FontId::proportional(15.0), colors.muted);
                             }
-                            let id = *id;
-                            let index = *index;
                             if close_response.clicked() || response.clicked_by(egui::PointerButton::Middle) {
                                 *action = Some(WorkspaceAction::Close(vec![id.clone()]));
                             } else if response.clicked() {
@@ -406,7 +409,7 @@ impl NativeApp {
         if left { paint_tab_fade(ui, tab_area, padding, colors.chrome, true); }
         if right { paint_tab_fade(ui, tab_area, padding, colors.chrome, false); }
 
-        let mut restore_focus = None;
+        let mut restore_focus = false;
         ui.scope_builder(egui::UiBuilder::new().id_salt("tab-actions").max_rect(toolbar), |ui| {
             ui.set_clip_rect(toolbar);
             ui.spacing_mut().button_padding = Vec2::ZERO;
@@ -433,11 +436,11 @@ impl NativeApp {
                     if ui.input(|input| (input.pointer.button_pressed(egui::PointerButton::Primary)
                         || input.pointer.button_released(egui::PointerButton::Primary))
                         && input.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))) {
-                        restore_focus = focused;
+                        restore_focus = true;
                     }
                     let response = ui.add_enabled_ui(can_scroll, |ui| {
                         ui.place(rect, egui::Button::new(arrow).frame(false).sense(Sense::CLICK))
-                    }).inner.on_hover_text(label);
+                    }).inner.on_hover_text(label).on_disabled_hover_text(label);
                     if response.clicked() {
                         let target = if index == 0 {
                             measured.iter().rfind(|tab| tab.left < state.offset - TAB_EDGE_TOLERANCE)
@@ -656,7 +659,7 @@ fn paint_tab_activity(ui: &egui::Ui, rect: Rect, tint: Color32, time: f64,
 
     let painter = ui.painter().with_clip_rect(rect);
     if running {
-        let phase = (time / 1.7).sin() as f32;
+        let phase = (time * std::f64::consts::PI / 1.7).sin() as f32;
         let center = rect.center().x + rect.width() * 0.35 * phase;
         let width = rect.width() * 0.4;
         painter.hline(center - width / 2.0..=center + width / 2.0, rect.top() + 1.0,

@@ -27,9 +27,7 @@ use crate::native_update::{self, UpdateCheck};
 use crate::native_update_panel::{NativeUpdatePanel, UpdateAction, UpdateOperation};
 use crate::native_zmodem::{NativeZmodemAction, ZmodemBridge};
 use crate::remote_edit::RemoteEditEvent;
-use crate::session::{
-    SessionCommand, SessionEvent, TransferProgress, TransferProgressSender,
-};
+use crate::session::{SessionCommand, SessionEvent};
 use crate::store::{Store, WindowGeometry};
 
 #[path = "native_command.rs"]
@@ -38,6 +36,8 @@ pub(crate) mod command;
 mod completion;
 #[path = "native_docks.rs"]
 mod docks;
+#[path = "native_filer_jobs.rs"]
+mod filer_jobs;
 #[path = "native_ftp_workspace.rs"]
 mod ftp_workspace;
 #[path = "native_terminal.rs"]
@@ -53,8 +53,7 @@ use transfer::{XmodemRequest, XmodemTransfer, XmodemWriteResult};
 
 struct FilerLoadResult {
     request: u64,
-    transfer_id: Option<String>,
-    drag_out: Option<(PathBuf, bool)>,
+    quiet: bool,
     result: crate::error::Result<DirListing>,
 }
 
@@ -103,11 +102,6 @@ struct FilerDownloadConfirmation {
     merge: bool,
 }
 
-struct TransferProgressUpdate {
-    id: String,
-    progress: TransferProgress,
-}
-
 struct ZmodemWriteResult {
     id: String,
     written: usize,
@@ -132,8 +126,7 @@ struct RemoteDragSource {
 struct RemoteDragResult {
     drag_id: String,
     token: String,
-    transfer_id: String,
-    result: Result<(), String>,
+    error: Option<String>,
 }
 
 enum NativeUpdateResult {
@@ -243,6 +236,7 @@ pub struct NativeApp {
     filer_panel: NativeFilerPanel,
     filer_tx: Sender<FilerLoadResult>,
     filer_rx: Receiver<FilerLoadResult>,
+    filer_jobs: filer_jobs::FilerJobs,
     filer_target: Option<String>,
     filer_connection: Option<Connection>,
     filer_request: u64,
@@ -250,19 +244,14 @@ pub struct NativeApp {
     filer_path: String,
     filer_listing: Option<DirListing>,
     filer_loading: bool,
-    filer_error: Option<String>,
     filer_aux_tx: Sender<FilerAuxResult>,
     filer_aux_rx: Receiver<FilerAuxResult>,
     filer_open_with: Vec<PathBuf>,
     filer_directory_sizes: HashMap<String, HashMap<String, native_filer::CachedDirectorySize>>,
-    filer_size_pending: HashSet<String>,
+    filer_size_pending: HashMap<String, u64>,
     filer_size_result: Option<(String, bool, u64)>,
     sender_panel: NativeSenderPanel,
     sender_runs: HashMap<String, command::SenderRun>,
-    progress_tx: Sender<TransferProgressUpdate>,
-    progress_rx: Receiver<TransferProgressUpdate>,
-    active_transfer: Option<String>,
-    transfer_progress: Option<TransferProgress>,
     upload_dialog: Option<String>,
     confirm_remove: Option<(String, bool)>,
     confirm_download: Option<FilerDownloadConfirmation>,
@@ -313,7 +302,6 @@ impl NativeApp {
         let (open_tx, open_rx) = std::sync::mpsc::channel();
         let (filer_tx, filer_rx) = std::sync::mpsc::channel();
         let (filer_aux_tx, filer_aux_rx) = std::sync::mpsc::channel();
-        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
         let (zmodem_tx, zmodem_rx) = std::sync::mpsc::channel();
         let (xmodem_tx, xmodem_rx) = std::sync::mpsc::channel();
         let (remote_drag_tx, remote_drag_rx) = std::sync::mpsc::channel();
@@ -383,6 +371,7 @@ impl NativeApp {
             filer_panel: NativeFilerPanel::default(),
             filer_tx,
             filer_rx,
+            filer_jobs: filer_jobs::FilerJobs::default(),
             filer_target: None,
             filer_connection: None,
             filer_request: 0,
@@ -390,20 +379,15 @@ impl NativeApp {
             filer_path: crate::fs_local::home(),
             filer_listing: None,
             filer_loading: false,
-            filer_error: None,
             filer_aux_tx,
             filer_aux_rx,
             filer_open_with: crate::native_preferences::load_filer_open_with(),
             filer_directory_sizes: HashMap::new(),
-            filer_size_pending: HashSet::new(),
+            filer_size_pending: HashMap::new(),
             filer_size_result: None,
             sender_panel: NativeSenderPanel::new(),
             sender_runs: HashMap::new(),
             dock_interaction: Default::default(),
-            progress_tx,
-            progress_rx,
-            active_transfer: None,
-            transfer_progress: None,
             confirm_remove: None,
             confirm_download: None,
             upload_dialog: None,
@@ -526,19 +510,25 @@ impl NativeApp {
 
     fn load_filer_path(&mut self, path: String) {
         if !self.filer_is_offline() {
+            self.filer_jobs.clear_error(self.filer_target.as_deref().unwrap_or_default());
             self.request_filer_listing(Some(path), false);
         }
     }
 
-    fn begin_filer_request(&mut self) -> u64 {
-        self.filer_request += 1;
-        self.filer_loading = true;
-        self.filer_error = None;
-        self.filer_request
+    fn request_filer_listing(&mut self, path: Option<String>, fallback_home: bool) {
+        self.spawn_filer_listing(path, fallback_home, false);
     }
 
-    fn request_filer_listing(&mut self, path: Option<String>, fallback_home: bool) {
-        let request = self.begin_filer_request();
+    fn refresh_filer_after_work(&mut self) {
+        if !self.filer_is_offline() && !self.filer_loading && !self.filer_path.is_empty() {
+            self.spawn_filer_listing(Some(self.filer_path.clone()), false, true);
+        }
+    }
+
+    fn spawn_filer_listing(&mut self, path: Option<String>, fallback_home: bool, quiet: bool) {
+        self.filer_request += 1;
+        self.filer_loading = true;
+        let request = self.filer_request;
         let target = self.filer_target.clone();
         let state = Arc::clone(&self.state);
         let sender = self.filer_tx.clone();
@@ -553,7 +543,7 @@ impl NativeApp {
                 let home = native_file_service::home(&state, target.as_deref()).await?;
                 native_file_service::list(&state, target.as_deref(), &home).await
             }.await;
-            let _ = sender.send(FilerLoadResult { request, drag_out: None, transfer_id: None, result });
+            let _ = sender.send(FilerLoadResult { request, quiet, result });
         });
     }
 
@@ -562,7 +552,8 @@ impl NativeApp {
     }
 
     fn filer_accepts_drop(&self) -> bool {
-        !self.filer_is_offline() && !self.filer_loading && self.active_transfer.is_none()
+        !self.filer_is_offline() && !self.filer_loading
+            && !self.filer_jobs.busy(self.filer_target.as_deref().unwrap_or_default())
             && self.filer_listing.is_some() && self.filer_path != "This PC"
     }
 
@@ -574,11 +565,11 @@ impl NativeApp {
         if target == self.filer_target.as_deref() && connection == self.filer_connection {
             return;
         }
+        self.filer_jobs.cancel_stage(self.filer_target.as_deref().unwrap_or_default());
         self.filer_target = target.map(str::to_owned);
         self.filer_connection = connection;
         self.filer_path.clear();
         self.filer_listing = None;
-        self.filer_error = None;
         self.filer_size_result = None;
         self.confirm_remove = None;
         self.confirm_download = None;
@@ -942,40 +933,6 @@ impl NativeApp {
         }
     }
 
-    fn run_filer_operation(&mut self, operation: FilerOperation) {
-        let target = self.filer_target.clone();
-        let path = self.filer_path.clone();
-        let request = self.begin_filer_request();
-        let state = self.state.clone();
-        let sender = self.filer_tx.clone();
-        self.runtime.spawn(async move {
-            let result = match operation {
-                FilerOperation::CreateFile(path) => {
-                    native_file_service::create_file(&state, target.as_deref(), &path).await
-                }
-                FilerOperation::CreateFolder(path) => {
-                    native_file_service::create_folder(&state, target.as_deref(), &path).await
-                }
-                FilerOperation::Rename(from, to) => {
-                    native_file_service::rename(&state, target.as_deref(), &from, &to).await
-                }
-                FilerOperation::Remove(path, is_dir) => {
-                    native_file_service::remove(&state, target.as_deref(), &path, is_dir).await
-                }
-            };
-            let result = match result {
-                Ok(()) => native_file_service::list(&state, target.as_deref(), &path).await,
-                Err(error) => Err(error),
-            };
-            let _ = sender.send(FilerLoadResult {
-                drag_out: None,
-                request,
-                transfer_id: None,
-                result,
-            });
-        });
-    }
-
     fn apply_filer_action(
         &mut self,
         action: NativeFilerAction,
@@ -1031,7 +988,7 @@ impl NativeApp {
                 if let Some(target) = self.filer_target.clone() {
                     self.open_remote_file(target, path, FileOpener::Default);
                 } else if let Err(error) = open::that(&path) {
-                    self.filer_error = Some(error.to_string());
+                    self.filer_jobs.error("", error.to_string());
                 }
             }
             NativeFilerAction::OpenWith { path, application } => {
@@ -1058,7 +1015,7 @@ impl NativeApp {
                         Ok(()) => if let FileOpener::Application(application) = opener {
                             self.remember_filer_application(application);
                         },
-                        Err(error) => self.filer_error = Some(error.to_string()),
+                        Err(error) => self.filer_jobs.error("", error.to_string()),
                     }
                 }
             }
@@ -1073,7 +1030,7 @@ impl NativeApp {
             NativeFilerAction::Download(entries) => {
                 let use_zh = crate::native_panel_style::is_chinese(ctx);
                 if let Err(error) = self.request_filer_download(entries, use_zh) {
-                    self.filer_error = Some(error.to_string());
+                    self.filer_jobs.error(self.filer_target.as_deref().unwrap_or_default(), error.to_string());
                 }
             }
             NativeFilerAction::DragOut { path, is_dir } => {
@@ -1084,7 +1041,7 @@ impl NativeApp {
                         self.remote_drag_sources.insert(
                             drag_id.clone(),
                             RemoteDragSource {
-                                session_id,
+                                session_id: session_id.clone(),
                                 remote_path: path,
                                 is_dir,
                                 ended: false,
@@ -1101,16 +1058,16 @@ impl NativeApp {
                         ) {
                             self.remote_drag_sources.remove(&drag_id);
                             crate::native_drag::cancel_remote_file_drag(&drag_id);
-                            self.notice = Some(format!("Could not start remote drag: {error}"));
+                            self.filer_jobs.error(&session_id, format!("Could not start remote drag: {error}"));
                         }
                     } else if let Err(error) = crate::native_drag::check_file_drag_support(frame) {
-                        self.notice = Some(format!("Could not start remote drag: {error}"));
+                        self.filer_jobs.error(&session_id, format!("Could not start remote drag: {error}"));
                     } else {
                         match fs_local::drag_staging_path(&name) {
                             Ok(local_path) => self
                                 .start_remote_drag_download(session_id, path, local_path, is_dir),
                             Err(error) => {
-                                self.notice = Some(format!("Could not prepare drag: {error}"))
+                                self.filer_jobs.error(&session_id, format!("Could not prepare drag: {error}"));
                             }
                         }
                     }
@@ -1119,9 +1076,7 @@ impl NativeApp {
                 }
             }
             NativeFilerAction::Cancel => {
-                if let Some(id) = &self.active_transfer {
-                    self.state.transfers.cancel(id);
-                }
+                self.filer_jobs.cancel(self.filer_target.as_deref().unwrap_or_default());
             }
         }
     }
@@ -1141,11 +1096,12 @@ impl NativeApp {
             self.filer_size_result = Some((entry.name, false, entry.size));
             return;
         }
-        if !self.filer_size_pending.insert(session_id.clone()) { return; }
+        if self.filer_size_pending.contains_key(&session_id) { return; }
         let state = Arc::clone(&self.state);
         let sender = self.filer_aux_tx.clone();
         let request = self.filer_request;
-        self.filer_error = None;
+        self.filer_size_pending.insert(session_id.clone(), request);
+        self.filer_jobs.clear_error(&session_id);
         self.runtime.spawn(async move {
             let result = native_file_service::directory_sizes(&state, &session_id, entry.path.clone()).await;
             let _ = sender.send(FilerAuxResult::DirectorySizes {
@@ -1189,133 +1145,6 @@ impl NativeApp {
         Ok(())
     }
 
-    fn open_remote_file(&mut self, session_id: String, remote_path: String, opener: FileOpener) {
-        let name = Path::new(&remote_path)
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let local_path = match self
-            .state
-            .remote_edits
-            .local_path(&session_id, &remote_path, &name)
-        {
-            Ok(path) => path,
-            Err(error) => {
-                self.filer_error = Some(error.to_string());
-                return;
-            }
-        };
-        let (transfer_id, progress) = self.begin_transfer();
-        let state = self.state.clone();
-        let events = self.remote_edit_tx.clone();
-        let runtime = self.runtime.handle().clone();
-        let sender = self.filer_tx.clone();
-        let aux = self.filer_aux_tx.clone();
-        let listing_path = self.filer_path.clone();
-        let event_path = remote_path.clone();
-        let request = self.begin_filer_request();
-        self.runtime.spawn(async move {
-            let transfer = native_file_service::transfer(
-                &state,
-                &session_id,
-                TransferDirection::Download,
-                local_path.to_string_lossy().into_owned(),
-                remote_path.clone(),
-                false,
-                progress,
-                transfer_id.clone(),
-            )
-            .await;
-            let mut open_error = transfer.as_ref().err().map(ToString::to_string);
-            if transfer.is_ok() {
-                if let Err(error) = state.remote_edits.watch(
-                    runtime,
-                    state.clone(),
-                    events.clone(),
-                    session_id.clone(),
-                    local_path.clone(),
-                    remote_path.clone(),
-                ) {
-                    open_error = Some(error.to_string());
-                } else {
-                    match opener.open(&local_path) {
-                        Ok(()) => if let FileOpener::Application(application) = opener {
-                            let _ = aux.send(FilerAuxResult::OpenedWith(application));
-                        },
-                        Err(error) => open_error = Some(format!("{}: {error}", local_path.display())),
-                    }
-                }
-            }
-            if let Some(message) = open_error.clone() {
-                let _ = events.send(RemoteEditEvent {
-                    session_id: session_id.clone(),
-                    remote_path: event_path.clone(),
-                    name: name.clone(),
-                    status: "error",
-                    message: Some(message),
-                });
-            }
-            let result = if let Err(error) = transfer {
-                Err(error)
-            } else {
-                native_file_service::list(&state, Some(&session_id), &listing_path).await
-            };
-            let _ = sender.send(FilerLoadResult {
-                drag_out: None,
-                request,
-                transfer_id: Some(transfer_id),
-                result,
-            });
-        });
-    }
-    fn begin_transfer(&mut self) -> (String, TransferProgressSender) {
-        let id = uuid::Uuid::new_v4().to_string();
-        self.active_transfer = Some(id.clone());
-        self.transfer_progress = Some(TransferProgress {
-            transferred: 0,
-            total: 0,
-        });
-        let (sender, mut receiver) = tokio_mpsc::unbounded_channel();
-        let ui_sender = self.progress_tx.clone();
-        let progress_id = id.clone();
-        self.runtime.spawn(async move {
-            while let Some(progress) = receiver.recv().await {
-                let _ = ui_sender.send(TransferProgressUpdate {
-                    id: progress_id.clone(),
-                    progress,
-                });
-            }
-        });
-        (id, sender)
-    }
-
-    fn start_remote_transfer(
-        &mut self,
-        session_id: String,
-        direction: TransferDirection,
-        files: Vec<(String, String, bool)>,
-    ) {
-        let (id, progress) = self.begin_transfer();
-        let state = self.state.clone();
-        let sender = self.filer_tx.clone();
-        let listing_path = self.filer_path.clone();
-        let request = self.begin_filer_request();
-        self.runtime.spawn(async move {
-            let outcome = native_file_service::transfer_batch(&state, &session_id, direction, files, progress, id.clone()).await;
-            let result = match outcome {
-                Ok(()) => native_file_service::list(&state, Some(&session_id), &listing_path).await,
-                Err(error) => Err(error),
-            };
-            let _ = sender.send(FilerLoadResult {
-                drag_out: None,
-                request,
-                transfer_id: Some(id),
-                result,
-            });
-        });
-    }
-
     fn upload_filer_sources(&mut self, mut sources: Vec<PathBuf>, directory: String) {
         sources.retain(|path| path.file_name().is_some());
         if sources.is_empty() { return; }
@@ -1330,132 +1159,14 @@ impl NativeApp {
         }
     }
 
-    fn start_local_copy(&mut self, sources: Vec<PathBuf>, destination: String) {
-        let (id, progress) = self.begin_transfer();
-        let sender = self.filer_tx.clone();
-        let listing_path = self.filer_path.clone();
-        let state = self.state.clone();
-        let request = self.begin_filer_request();
-        self.runtime.spawn(async move {
-            let active = state.transfers.begin(Some(id.clone()));
-            let cancel = active.flag();
-            let result = tokio::task::spawn_blocking(move || {
-                for source in sources {
-                    fs_local::copy_into_cancellable(
-                        &source.to_string_lossy(),
-                        &destination,
-                        &progress,
-                        &cancel,
-                    )?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|error| crate::error::AppError::new(error.to_string()))
-            .and_then(|result| result);
-            let result = result.and_then(|()| fs_local::list(&listing_path));
-            let _ = sender.send(FilerLoadResult {
-                drag_out: None,
-                request,
-                transfer_id: Some(id),
-                result,
-            });
-        });
-    }
-
-    fn start_remote_drag_download(
-        &mut self,
-        session_id: String,
-        remote_path: String,
-        local_path: PathBuf,
-        is_dir: bool,
-    ) {
-        let (id, progress) = self.begin_transfer();
-        let state = self.state.clone();
-        let sender = self.filer_tx.clone();
-        let listing_path = self.filer_path.clone();
-        let request = self.begin_filer_request();
-        self.runtime.spawn(async move {
-            let transfer = native_file_service::transfer(
-                &state,
-                &session_id,
-                TransferDirection::Download,
-                local_path.to_string_lossy().into_owned(),
-                remote_path,
-                is_dir,
-                progress,
-                id.clone(),
-            )
-            .await;
-            if transfer.is_err() {
-                if let Err(error) = fs_local::remove_drag_staging(&local_path) {
-                    eprintln!("EdgeTerm: could not remove failed drag staging: {error}");
-                }
-            }
-            let drag_out = transfer.is_ok().then_some((local_path, is_dir));
-            let result = match transfer {
-                Ok(()) => native_file_service::list(&state, Some(&session_id), &listing_path).await,
-                Err(error) => Err(error),
-            };
-            let _ = sender.send(FilerLoadResult {
-                request,
-                transfer_id: Some(id),
-                drag_out,
-                result,
-            });
-        });
-    }
-
     fn start_file_drag(&mut self, frame: &eframe::Frame, path: PathBuf, is_dir: bool) -> bool {
         match crate::native_drag::start_file_drag(frame, path, is_dir) {
             Ok(()) => true,
             Err(error) => {
-                self.notice = Some(format!("Could not start file drag: {error}"));
+                self.filer_jobs.error(self.filer_target.as_deref().unwrap_or_default(), format!("Could not start file drag: {error}"));
                 false
             }
         }
-    }
-
-    fn start_remote_promise_write(&mut self, drag_id: String, token: String, destination: PathBuf) {
-        let Some((session_id, remote_path, is_dir)) =
-            self.remote_drag_sources.get(&drag_id).map(|source| {
-                (
-                    source.session_id.clone(),
-                    source.remote_path.clone(),
-                    source.is_dir,
-                )
-            })
-        else {
-            crate::native_drag::finish_remote_file_drag(
-                &token,
-                Some("Remote drag source is no longer available".into()),
-            );
-            return;
-        };
-        let (transfer_id, progress) = self.begin_transfer();
-        let state = self.state.clone();
-        let sender = self.remote_drag_done_tx.clone();
-        let local_path = destination.to_string_lossy().into_owned();
-        self.runtime.spawn(async move {
-            let result = native_file_service::transfer(
-                &state,
-                &session_id,
-                TransferDirection::Download,
-                local_path,
-                remote_path,
-                is_dir,
-                progress,
-                transfer_id.clone(),
-            )
-            .await
-            .map_err(|error| error.to_string());
-            let _ = sender.send(RemoteDragResult {
-                drag_id,
-                token,
-                transfer_id,
-                result,
-            });
-        });
     }
 
     fn handle_update_action(&mut self, action: UpdateAction) {
@@ -1638,6 +1349,8 @@ impl NativeApp {
     }
 
     fn end_connection(&mut self, id: &str, status: String) {
+        self.filer_jobs.clear(id);
+        self.filer_size_pending.remove(id);
         self.state.remote_edits.stop_session(&self.remote_edit_tx, id);
         self.xmodem.remove(id);
         self.sender_runs.remove(id);
@@ -1685,6 +1398,8 @@ impl NativeApp {
         }
         match native_services::close_session_native(&self.state, id) {
             Ok(()) => {
+                self.filer_jobs.clear(id);
+                self.filer_size_pending.remove(id);
                 self.state
                     .remote_edits
                     .stop_session(&self.remote_edit_tx, id);
@@ -2048,8 +1763,7 @@ impl NativeApp {
             }
         }
         while let Ok(event) = self.remote_edit_rx.try_recv() {
-            let status = event.message.unwrap_or_else(|| event.status.to_string());
-            self.notice = Some(format!("Remote file {}: {status}", event.name));
+            self.handle_filer_edit_event(event);
         }
         self.poll_xmodem();
         let mut tmux_cwd = None;
@@ -2129,10 +1843,12 @@ impl NativeApp {
             match result {
                 FilerAuxResult::OpenedWith(path) => self.remember_filer_application(path),
                 FilerAuxResult::DirectorySizes { session_id, directory, request, name, result } => {
+                    if self.filer_size_pending.get(&session_id) != Some(&request) { continue; }
                     self.filer_size_pending.remove(&session_id);
+                    if !self.terminals.get(&session_id).is_some_and(|terminal| terminal.connection == Connection::Connected) { continue; }
                     let active = request == self.filer_request && self.filer_target.as_deref() == Some(&session_id);
                     match result {
-                        Ok(sizes) if self.terminals.contains_key(&session_id) => {
+                        Ok(sizes) => {
                             if active {
                                 self.filer_size_result = sizes.get(&directory).map(|&size| (name, true, size));
                             }
@@ -2145,68 +1861,31 @@ impl NativeApp {
                                 sizes.into_iter().map(|(path, bytes)| (path, native_filer::CachedDirectorySize::new(bytes, now))),
                             );
                         }
-                        Err(error) if active => self.filer_error = Some(error.to_string()),
-                        _ => {}
+                        Err(error) => self.filer_jobs.error(&session_id, error.to_string()),
                     }
                 }
             }
         }
         while let Ok(result) = self.filer_rx.try_recv() {
-            if let Some(id) = result.transfer_id.as_deref() {
-                if self.active_transfer.as_deref() == Some(id) {
-                    self.active_transfer = None;
-                    self.transfer_progress = None;
-                }
-            }
-            if result.request != self.filer_request {
-                if let Some((path, _)) = result.drag_out.as_ref() {
-                    if let Err(error) = fs_local::remove_drag_staging(path) {
-                        eprintln!("EdgeTerm: could not remove stale drag staging: {error}");
-                    }
-                }
-                continue;
-            }
-            if let Some(drag_out) = result.drag_out {
-                self.ready_drag = Some(drag_out);
-            }
+            if result.request != self.filer_request { continue; }
             self.filer_loading = false;
             match result.result {
                 Ok(listing) => {
                     self.filer_path.clone_from(&listing.path);
                     self.filer_paths.insert(self.filer_target.clone(), listing.path.clone());
                     self.filer_listing = Some(listing);
-                    self.filer_error = None;
                 }
-                Err(error) => {
+                Err(error) if !result.quiet => {
                     self.filer_listing = None;
-                    self.filer_error = Some(error.to_string());
+                    self.filer_jobs.error(self.filer_target.as_deref().unwrap_or_default(), error.to_string());
                 }
-            }
-        }
-        while let Ok(update) = self.progress_rx.try_recv() {
-            if self.active_transfer.as_deref() == Some(update.id.as_str()) {
-                self.transfer_progress = Some(update.progress);
+                Err(_) => {},
             }
         }
         while let Ok(result) = self.remote_drag_done_rx.try_recv() {
-            crate::native_drag::finish_remote_file_drag(
-                &result.token,
-                result.result.as_ref().err().cloned(),
-            );
-            if self.active_transfer.as_deref() == Some(result.transfer_id.as_str()) {
-                self.active_transfer = None;
-                self.transfer_progress = None;
-            }
-            if let Some(source) = self.remote_drag_sources.get_mut(&result.drag_id) {
-                source.pending_writes = source.pending_writes.saturating_sub(1);
-                if source.ended && source.pending_writes == 0 {
-                    source.expires_at = Some(Instant::now() + Duration::from_secs(60));
-                }
-            }
-            if let Err(error) = result.result {
-                self.notice = Some(format!("Remote drag failed: {error}"));
-            }
+            self.finish_filer_promise(&result.drag_id, &result.token, result.error);
         }
+        self.poll_filer_jobs();
         while let Ok(result) = self.update_rx.try_recv() {
             match result {
                 NativeUpdateResult::Checked(Ok(check)) => {
@@ -2391,6 +2070,9 @@ enum ClosePrompt {
 
 impl eframe::App for NativeApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if !ui.input(|input| input.pointer.primary_down()) {
+            self.filer_jobs.cancel_stage(self.filer_target.as_deref().unwrap_or_default());
+        }
         self.poll_messages();
         let ctx = ui.ctx().clone();
         self.update_command_activity();
@@ -2941,7 +2623,7 @@ impl eframe::App for NativeApp {
                 self.import_settings = false;
             }
         }
-        if self.notice.is_some() || self.transfer_progress.is_some() {
+        if self.notice.is_some() {
             egui::Panel::bottom("native-status").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(notice) = &self.notice {
@@ -2949,9 +2631,6 @@ impl eframe::App for NativeApp {
                         if ui.small_button("×").on_hover_text(tr("Dismiss", "关闭提示")).clicked() {
                             self.notice = None;
                         }
-                    }
-                    if let Some(progress) = &self.transfer_progress {
-                        ui.label(format!("{} / {} {}", progress.transferred, progress.total, tr("bytes", "字节")));
                     }
                 });
             });
@@ -2981,7 +2660,7 @@ impl eframe::App for NativeApp {
             }
         }
         if let Some((path, is_dir)) = self.ready_drag.take() {
-            if !self.start_file_drag(frame, path.clone(), is_dir) {
+            if !ctx.input(|input| input.pointer.primary_down()) || !self.start_file_drag(frame, path.clone(), is_dir) {
                 if let Err(error) = fs_local::remove_drag_staging(&path) {
                     eprintln!("EdgeTerm: could not remove failed drag staging: {error}");
                 }

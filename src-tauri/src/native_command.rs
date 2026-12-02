@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -30,6 +31,7 @@ pub(super) struct SenderRun {
     wait: Option<(Instant, Option<u64>)>,
 }
 
+#[derive(Clone)]
 struct Prompt {
     marker: u64,
     text: String,
@@ -38,20 +40,20 @@ struct Prompt {
 impl Prompt {
     fn current(terminal: &Terminal) -> Option<Self> {
         let (row, text) = cursor_line(terminal)?;
-        let end = prompt_end(&text)?;
-        if end != text.len() { return None; }
+        if prompt_end(&text) != Some(text.len()) { return None; }
         Some(Self { marker: row, text })
     }
 
     fn returned(&self, terminal: &Terminal) -> bool {
-        let Some(next) = Self::current(terminal) else { return false; };
-        next.marker > self.marker && (next.text == self.text || next.text.trim_end().ends_with(['$', '#', '>', '%']))
+        let Some((marker, text)) = cursor_line(terminal) else { return false; };
+        marker > self.marker && (text == self.text || prompt_end(&text) == Some(text.len()))
     }
 }
 
 pub(super) fn cursor_line(terminal: &Terminal) -> Option<(u64, String)> {
     if terminal.active_modes().alt_screen { return None; }
     let (col, row) = terminal.cursor_pos();
+    let cursor_end = usize::from(col) + usize::from(terminal.cursor().pending_wrap);
     let grid = terminal.grid();
     let last = grid.history_len() + usize::from(row);
     let mut first = last;
@@ -62,7 +64,7 @@ pub(super) fn cursor_line(terminal: &Terminal) -> Option<(u64, String)> {
     let mut text = String::new();
     for index in first..=last {
         let line = grid.row_by_buf(index)?;
-        let len = if index == last { line.len().min(usize::from(col)) } else { line.len() };
+        let len = if index == last { line.len().min(cursor_end) } else { line.len() };
         for cell in &line.cells()[..len] {
             if cell.is_wide_spacer() || cell.is_wrap_spacer() || cell.is_sized_spacer() { continue; }
             if let Some(extra) = grid.cell_extra(cell.extra_id) {
@@ -76,18 +78,19 @@ pub(super) fn cursor_line(terminal: &Terminal) -> Option<(u64, String)> {
 }
 
 pub(super) fn prompt_end(line: &str) -> Option<usize> {
-    if line.trim_start().starts_with('>') { return None; }
-    line.char_indices().find_map(|(index, marker)| {
-        let before = &line[..index];
-        let after = &line[index + marker.len_utf8()..];
-        let shell = matches!(marker, '$' | '#' | '%') && (index == 0 || !before.ends_with(char::is_whitespace));
-        let path = marker == '>' && (before.starts_with("PS ") || before.as_bytes().get(1) == Some(&b':'));
-        if (shell || path) && (after.is_empty() || after.starts_with(' ')) {
-            Some(index + marker.len_utf8() + usize::from(after.starts_with(' ')))
-        } else {
-            None
-        }
-    })
+    static PROMPT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(concat!(
+        r"^(?:",
+        r"(?:PS(?:\s?(?:[A-Za-z]:\\|[/~])[^<>|]*)?|[A-Za-z]:\\[^<>|]*)> ?|",
+        r"\[?[\w.-]+@[\w.-]+(?::|\s+)[^\]$#>%❯]*?\]?\s*[$#>%❯](?: |$)|",
+        r"<[^<>\s]+>(?: |$)|\[[~*]?[^\[\]\s]+\](?: |$)|",
+        r"[\w.@-]+(?:\([^()]+\))?[#>](?: |$)|",
+        r"\s*(?:\d+>?|(?:\.\s?){3,}>?|->|['\x22`]>|/\*>|>)\s|",
+        r"[\w.-]+[=\-*'\x22$(^!][*!?]?[#>]\s|",
+        r"(?:[A-Za-z~/][\w.~/-]*\s?)?(?:>>>|[$%❯➜])(?: |$)|",
+        r"[A-Za-z~/][\w.~/-]*\s?#(?: |$)|#(?: |$)",
+        r")",
+    )).expect("valid prompt matcher"));
+    PROMPT.find(line).map(|found| found.end())
 }
 
 impl NativeApp {

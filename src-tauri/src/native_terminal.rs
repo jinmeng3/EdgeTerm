@@ -347,8 +347,8 @@ impl NativeTerminal {
                 }
             }
             self.interaction.filter_paste(ui.ctx(), accepting_input, preferences.paste_warning);
-        }
             apply_backspace(ui.ctx(), erase);
+        }
         if active { self.interaction.search.prepare(&mut self.runtime); }
         let response = ui.scope_builder(UiBuilder::new().id_salt("grid").max_rect(body), |ui| {
             ui.set_clip_rect(body);

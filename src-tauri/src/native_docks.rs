@@ -198,11 +198,13 @@ impl NativeApp {
                                         else { "Session disconnected. Reconnect to browse and upload files." }),
                                     _ => None,
                                 };
+                                let source = self.filer_target.as_deref().unwrap_or_default();
+                                let feedback = self.filer_jobs.feedback(source, use_zh);
                                 filer_action = self.filer_panel.show(ui, &self.filer_path, self.filer_listing.as_ref(),
-                                    self.filer_loading, offline_reason.is_some(), offline_reason.or(self.filer_error.as_deref()),
-                                    self.transfer_progress.as_ref().map(|p| (p.transferred, p.total)),
+                                    self.filer_loading || self.filer_jobs.working(source), offline_reason.is_some(),
+                                    offline_reason.or(feedback.as_deref()), self.filer_jobs.transfer(source),
                                     self.filer_target.as_ref().and_then(|id| self.filer_directory_sizes.get(id)),
-                                    self.filer_target.as_ref().is_some_and(|id| self.filer_size_pending.contains(id)),
+                                    self.filer_target.as_ref().is_some_and(|id| self.filer_size_pending.contains_key(id)),
                                     &self.filer_open_with);
                                 if self.filer_accepts_drop() && ui.input(|input| !input.raw.hovered_files.is_empty()
                                     && input.pointer.hover_pos().is_some_and(|pos| slot.contains(pos)))

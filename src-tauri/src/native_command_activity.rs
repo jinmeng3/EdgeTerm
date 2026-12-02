@@ -24,6 +24,7 @@ pub(crate) struct CommandActivity {
     running: Option<RunningCommand>,
     badge: Option<(ActivityKind, bool)>,
     completion: u64,
+    prompt: Option<Prompt>,
     osc: ShellMarker,
 }
 
@@ -32,7 +33,7 @@ impl CommandActivity {
         self.badge
     }
 
-    pub(super) fn completion(&self) -> u64 {
+    pub(crate) fn completion(&self) -> u64 {
         self.completion
     }
 
@@ -72,7 +73,9 @@ impl CommandActivity {
         }
         if !input.contains(['\r', '\n']) { return; }
         let Some((marker, mut line)) = cursor_line(terminal) else { return; };
-        let Some(end) = prompt_end(&line) else { return; };
+        let end = self.prompt.as_ref().filter(|prompt| prompt.marker == marker && line.starts_with(&prompt.text))
+            .map(|prompt| prompt.text.len()).or_else(|| prompt_end(&line));
+        let Some(end) = end else { return; };
         let echoed = line.split_off(end);
         let pending = input.trim_matches(['\r', '\n']).trim();
         let command = if pending.is_empty() { echoed.trim() } else { pending };
@@ -89,16 +92,28 @@ impl CommandActivity {
         let mut from = 0;
         for (i, &byte) in bytes.iter().enumerate() {
             match self.osc.push(byte) {
-                Some(b'C') if self.running.is_none() => {
+                Some(b'A') => {
+                    self.finish();
+                    self.prompt = None;
+                }
+                Some(b'B') => {
+                    terminal.advance(&bytes[from..i]);
+                    from = i;
+                    self.prompt = cursor_line(terminal).map(|(marker, text)| Prompt { marker, text });
+                }
+                Some(b'C') => {
+                    let prompt = self.prompt.take();
+                    if self.running.is_some() { continue; }
                     terminal.advance(&bytes[from..i]);
                     from = i;
                     if !terminal.active_modes().alt_screen {
                         let line = cursor_line(terminal).map(|(_, text)| text).unwrap_or_default();
-                        let command = prompt_end(&line).map_or("", |end| line[end..].trim());
-                        self.begin(None, command);
+                        let command = prompt.as_ref().and_then(|prompt| line.strip_prefix(&prompt.text))
+                            .or_else(|| prompt_end(&line).map(|end| &line[end..])).unwrap_or("");
+                        self.begin(prompt, command.trim());
                     }
                 }
-                Some(b'A' | b'D') => self.finish(),
+                Some(b'D') => self.finish(),
                 _ => {}
             }
         }
@@ -116,7 +131,9 @@ impl CommandActivity {
             return None;
         }
         if command.trim().is_empty() { return None; }
-        let prompt = Prompt::current(terminal)?;
+        let prompt = self.prompt.as_ref().filter(|prompt| {
+            cursor_line(terminal).is_some_and(|(marker, text)| marker == prompt.marker && text == prompt.text)
+        }).cloned().or_else(|| Prompt::current(terminal))?;
         self.begin(Some(prompt), command);
         Some(self.completion)
     }
@@ -235,6 +252,34 @@ mod tests {
         let started = activity.start_sender(&terminal, "echo hi").unwrap();
         activity.advance(&mut terminal, b"echo hi\r\nhi\r\nuser$ ");
         assert_ne!(activity.completion(), started);
+        let continuation = activity.start_sender(&terminal, "select").unwrap();
+        activity.advance(&mut terminal, b"select\r\n    -> ");
+        assert_ne!(activity.completion(), continuation);
+    }
+
+    #[test]
+    fn native_command_activity_reads_wrapped_prompt_and_exact_width_input() {
+        let mut terminal = Terminal::new(8, 5, Default::default());
+        let mut activity = CommandActivity::default();
+        activity.advance(&mut terminal, b"host$ codex.exe ");
+        assert_eq!(cursor_line(&terminal).unwrap().1, "host$ codex.exe ");
+        activity.note_input(&terminal, "\r");
+        assert_eq!(activity.status(), None);
+        activity.note_input(&terminal, "test\r");
+        assert_eq!(activity.status(), Some((ActivityKind::Ai, true)));
+    }
+
+    #[test]
+    fn native_command_activity_tracks_sender_with_a_custom_osc_prompt() {
+        let mut terminal = Terminal::new(80, 10, Default::default());
+        let mut activity = CommandActivity::default();
+        activity.advance(&mut terminal, b"\x1b]133;A\x07ready! \x1b]133;B\x07");
+        let submitted = activity.start_sender(&terminal, "first").unwrap();
+        activity.advance(&mut terminal, b"first\r\nworking\r\n");
+        assert_eq!(activity.completion(), submitted);
+        activity.advance(&mut terminal, b"\x1b]133;D\x07\x1b]133;A\x07ready! \x1b]133;B\x07");
+        assert_ne!(activity.completion(), submitted);
+        assert!(activity.start_sender(&terminal, "second").is_some());
     }
 
     #[test]

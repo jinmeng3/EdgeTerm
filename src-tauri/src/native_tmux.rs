@@ -7,7 +7,7 @@ use eframe::egui;
 use egui_xterm::{ChannelInput, ScaleMode, TerminalConfig, TerminalRuntime};
 
 use crate::native_app::{terminal_channel_pair, TerminalChannels};
-use crate::error::{AppError, Result};
+use crate::error::AppError;
 use crate::native_app::command::{ActivityKind, CommandActivity};
 use crate::native_app::terminal::{apply_backspace, terminal_mouse};
 use crate::native_preferences::NativePreferences;
@@ -593,7 +593,7 @@ impl TmuxWorkspace {
         true
     }
 
-    pub(crate) fn send_target_input(&mut self, pane: u32, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn send_target_input(&mut self, pane: u32, bytes: &[u8]) -> crate::error::Result<()> {
         if self.close_pane.is_some() || self.pane_activity(pane).is_none() {
             return Err(AppError::new("The target tmux pane is unavailable"));
         }
@@ -601,15 +601,6 @@ impl TmuxWorkspace {
             return Err(AppError::new("The tmux input queue is full"));
         }
         Ok(())
-    }
-
-    pub(crate) fn send_input(&mut self, bytes: &[u8]) -> bool {
-        if self.connected && self.close_pane.is_none() && !bytes.is_empty() {
-            if let Some(pane) = self.active_pane_id() {
-                self.input(pane, bytes.to_vec());
-            }
-        }
-        self.attached
     }
 
     pub(crate) fn clear(&mut self) -> bool {
@@ -908,10 +899,10 @@ impl TmuxWorkspace {
             }
         }
         for (pane, bytes) in writes {
-            let text = focused.then(|| String::from_utf8_lossy(&bytes).into_owned());
-            if self.input(pane, bytes) {
-                if let Some(text) = text { self.note_sender_input(pane, &text); }
+            if focused {
+                self.note_sender_input(pane, &String::from_utf8_lossy(&bytes));
             }
+            self.input(pane, bytes);
         }
         for (pane, direction, cells) in divider_commands {
             self.command(format!("resize-pane -t %{pane} -{direction} {cells}"));
@@ -1001,5 +992,33 @@ fn show_dividers(
         } else if response.drag_stopped() && remainder.is_some_and(|(previous, _)| previous == key) {
             *remainder = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_tmux_sender_keeps_the_original_pane_after_selection_changes() {
+        let mut workspace = TmuxWorkspace { connected: true, ..Default::default() };
+        let grid = Geometry { cols: 80, rows: 24, x: 0, y: 0 };
+        let mut pane = Pane::new(&workspace.config, grid);
+        pane.ready = true;
+        pane.write(b"host$ ", &mut Vec::new());
+        workspace.panes.insert(7, pane);
+        let ticket = workspace.start_sender_activity(7, "echo first").unwrap();
+        workspace.active_window = Some(2);
+        assert!(workspace.sender_pane().is_none());
+        workspace.send_target_input(7, b"echo first\n").unwrap();
+        let pane = workspace.panes.get_mut(&7).unwrap();
+        pane.write(b"echo first\r\nfirst\r\nhost$ ", &mut Vec::new());
+        assert_eq!(pane.activity.status(), Some((ActivityKind::Command, false)));
+        assert_ne!(pane.activity.completion(), ticket);
+        workspace.send_target_input(7, b"echo second\n").unwrap();
+        assert!(matches!(workspace.actions.pop_front(), Some(Action::Input { pane: 7, bytes, .. }) if bytes == b"echo first\n"));
+        assert!(matches!(workspace.actions.pop_front(), Some(Action::Input { pane: 7, bytes, .. }) if bytes == b"echo second\n"));
+        workspace.panes.remove(&7);
+        assert!(workspace.send_target_input(7, b"echo third\n").is_err());
     }
 }
