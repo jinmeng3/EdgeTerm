@@ -18,9 +18,10 @@ use crate::session::TransferProgress;
 pub(super) struct FtpWorkspace {
     remote: Browser,
     local: Browser,
+    show_local: bool,
     transfer: Option<Transfer>,
     confirmation: Option<(TransferPlan, String, bool)>,
-    status: Option<std::result::Result<TransferName, String>>,
+    confirmation_focus_cancel: bool,
     status: Option<std::result::Result<TransferName, String>>,
 }
 
@@ -34,6 +35,7 @@ struct Browser {
     pending: Option<Receiver<Result<DirListing>>>,
     error: Option<String>,
     edit: Option<Edit>,
+    edit_focus: bool,
 }
 
 struct Transfer {
@@ -46,6 +48,7 @@ struct Transfer {
 struct TransferPlan {
     direction: TransferDirection,
     name: TransferName,
+    target: String,
     entries: Vec<(String, String, bool)>,
 }
 
@@ -100,41 +103,78 @@ impl FtpWorkspace {
         let area = ui.available_rect_before_wrap();
         let footer_height = if self.transfer.is_some() { 52.0 } else { 32.0 };
         let body = area.with_max_y((area.bottom() - footer_height).max(area.top()));
-        let rail_width = (body.width() * 0.22).clamp(0.0, 104.0);
-        let center = body.center().x;
-        let rail = body.with_min_x(center - rail_width / 2.0).with_max_x(center + rail_width / 2.0);
-        let remote_rect = body.with_max_x(rail.left());
-        let local_rect = body.with_min_x(rail.right());
         let busy = self.transfer.is_some() || self.confirmation.is_some();
-        for (browser, target, rect, title, subtitle) in [
-            (&mut self.remote, Some(id), remote_rect, protocol, address),
-            (&mut self.local, None, local_rect, label("Local Computer", "本地计算机"), label("This device", "此设备")),
-        ] {
-            ui.scope_builder(egui::UiBuilder::new().id_salt(target.is_some()).max_rect(rect.shrink(5.0)), |ui| {
-                ui.set_clip_rect(rect);
+        let available = !busy && self.remote.pending.is_none() && self.local.pending.is_none()
+            && !self.remote.path().is_empty() && !self.local.path().is_empty()
+            && self.local.path() != "This PC";
+        let narrow = body.width() < 680.0;
+        let border = ui.visuals().widgets.noninteractive.bg_stroke;
+        if narrow {
+            let switch = Rect::from_min_size(area.min, egui::vec2(area.width(), 30.0));
+            ui.scope_builder(egui::UiBuilder::new().id_salt("ftp-browser-switch").max_rect(switch), |ui| {
+                ui.horizontal_centered(|ui| {
+                    let remote = ui.selectable_label(!self.show_local, label("Remote", "远程"));
+                    if remote.clicked() { self.show_local = false; }
+                    let local = ui.selectable_label(self.show_local, label("Local Computer", "本地计算机"));
+                    if local.clicked() { self.show_local = true; }
+                });
+            });
+            let content_bottom = (body.bottom() - 38.0).max(body.top());
+            let pane = body.with_min_y((body.top() + 32.0).min(content_bottom)).with_max_y(content_bottom);
+            let (browser, target, title, subtitle) = if self.show_local {
+                (&mut self.local, None, label("Local Computer", "本地计算机"), label("This device", "此设备"))
+            } else {
+                (&mut self.remote, Some(id), protocol, address)
+            };
+            ui.scope_builder(egui::UiBuilder::new().id_salt(if target.is_some() { "ftp-remote-browser" } else { "ftp-local-browser" }).max_rect(pane.shrink(5.0)), |ui| {
+                ui.set_clip_rect(pane);
                 if let Some(operation) = browser.show(ui, title, subtitle, busy, target.is_some(), use_zh) {
                     browser.run(runtime, state, target, operation);
                 }
             });
-        }
-        let available = !busy && self.remote.pending.is_none() && self.local.pending.is_none()
-            && !self.remote.path().is_empty() && !self.local.path().is_empty()
-            && self.local.path() != "This PC";
-        let actions = Rect::from_center_size(rail.center(), egui::vec2(rail.width().max(1.0), 65.0));
-        ui.scope_builder(egui::UiBuilder::new().id_salt("transfer").max_rect(actions), |ui| {
-            ui.set_clip_rect(rail);
-            ui.vertical_centered(|ui| {
-                if chrome::primary(ui, label("← Upload", "← 上传"), available && !self.local.selection.is_empty()).clicked() {
-                    self.request_transfer(runtime, state, id, TransferDirection::Upload, use_zh);
-                }
-                if chrome::primary(ui, label("Download →", "下载 →"), available && !self.remote.selection.is_empty()).clicked() {
-                    self.request_transfer(runtime, state, id, TransferDirection::Download, use_zh);
-                }
+            let actions = Rect::from_min_max(egui::pos2(area.left(), content_bottom), egui::pos2(area.right(), body.bottom()));
+            ui.scope_builder(egui::UiBuilder::new().id_salt("ftp-transfer-actions").max_rect(actions), |ui| {
+                ui.horizontal_centered(|ui| {
+                    if chrome::primary(ui, label("← Upload", "← 上传"), available && !self.local.selection.is_empty()).clicked() {
+                        self.request_transfer(runtime, state, id, TransferDirection::Upload, use_zh);
+                    }
+                    if chrome::primary(ui, label("Download →", "下载 →"), available && !self.remote.selection.is_empty()).clicked() {
+                        self.request_transfer(runtime, state, id, TransferDirection::Download, use_zh);
+                    }
+                });
             });
-        });
-        let border = ui.visuals().widgets.noninteractive.bg_stroke;
-        ui.painter().vline(rail.left(), rail.y_range(), border);
-        ui.painter().vline(rail.right(), rail.y_range(), border);
+        } else {
+            let rail_width = (body.width() * 0.22).clamp(0.0, 104.0);
+            let center = body.center().x;
+            let rail = body.with_min_x(center - rail_width / 2.0).with_max_x(center + rail_width / 2.0);
+            let remote_rect = body.with_max_x(rail.left());
+            let local_rect = body.with_min_x(rail.right());
+            for (browser, target, rect, title, subtitle) in [
+                (&mut self.remote, Some(id), remote_rect, protocol, address),
+                (&mut self.local, None, local_rect, label("Local Computer", "本地计算机"), label("This device", "此设备")),
+            ] {
+                ui.scope_builder(egui::UiBuilder::new().id_salt(target.is_some()).max_rect(rect.shrink(5.0)), |ui| {
+                    ui.set_clip_rect(rect);
+                    if let Some(operation) = browser.show(ui, title, subtitle, busy, target.is_some(), use_zh) {
+                        browser.run(runtime, state, target, operation);
+                    }
+                });
+            }
+            let actions = Rect::from_center_size(rail.center(), egui::vec2(rail.width().max(1.0), 65.0));
+            ui.scope_builder(egui::UiBuilder::new().id_salt("transfer").max_rect(actions), |ui| {
+                ui.set_clip_rect(rail);
+                ui.vertical_centered(|ui| {
+                    if chrome::primary(ui, label("← Upload", "← 上传"), available && !self.local.selection.is_empty()).clicked() {
+                        self.request_transfer(runtime, state, id, TransferDirection::Upload, use_zh);
+                    }
+                    if chrome::primary(ui, label("Download →", "下载 →"), available && !self.remote.selection.is_empty()).clicked() {
+                        self.request_transfer(runtime, state, id, TransferDirection::Download, use_zh);
+                    }
+                });
+            });
+            ui.painter().vline(rail.left(), rail.y_range(), border);
+            ui.painter().vline(rail.right(), rail.y_range(), border);
+        }
         ui.painter().hline(area.x_range(), body.bottom(), border);
         let footer = area.with_min_y(body.bottom()).shrink(6.0);
         ui.scope_builder(egui::UiBuilder::new().id_salt("status").max_rect(footer), |ui| {
@@ -156,16 +196,34 @@ impl FtpWorkspace {
         });
         if let Some((plan, message, merge)) = self.confirmation.take() {
             let dialog = egui::Modal::new(ui.make_persistent_id("ftp-transfer-confirmation")).show(ui.ctx(), |ui| {
-                ui.set_width(360.0);
+                ui.set_width(420.0);
                 ui.heading(match plan.direction {
                     TransferDirection::Upload => label("Upload", "上传"),
                     TransferDirection::Download => label("Download", "下载"),
                 });
-                ui.label(&message);
-                ui.horizontal(|ui| {
-                    if ui.button(label("Cancel", "取消")).clicked() { Some(false) }
-                    else if chrome::primary(ui, if merge { label("Merge", "合并") } else { label("Replace", "替换") }, true).clicked()
-                        || ui.input(|input| input.key_pressed(egui::Key::Enter)) { Some(true) }
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.weak(label("Destination", "目标位置"));
+                    ui.add(egui::Label::new(plan.target.as_str()).wrap());
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(message.as_str()).wrap());
+                });
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let action_label = if merge {
+                        label("Merge folders", "合并文件夹")
+                    } else {
+                        label("Replace files and merge folders", "替换文件并合并文件夹")
+                    };
+                    let action = if merge {
+                        chrome::primary(ui, action_label, true)
+                    } else {
+                        chrome::danger_button(ui, action_label, true)
+                    };
+                    let cancel = chrome::secondary_button(ui, label("Cancel", "取消"), true);
+                    if std::mem::take(&mut self.confirmation_focus_cancel) { cancel.request_focus(); }
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if cancel.clicked() || (cancel.has_focus() && enter) { Some(false) }
+                    else if action.clicked() || (action.has_focus() && enter) { Some(true) }
                     else { None }
                 }).inner
             });
@@ -205,8 +263,9 @@ impl FtpWorkspace {
             Ok(existing) => existing,
             Err(error) => { self.status = Some(Err(error.to_string())); return; }
         };
-        let plan = TransferPlan { direction, name, entries };
+        let plan = TransferPlan { direction, name, target: destination.path().to_owned(), entries };
         if let Some((message, merge)) = files::replace_prompt(&existing, local, use_zh) {
+            self.confirmation_focus_cancel = true;
             self.confirmation = Some((plan, message, merge));
         } else {
             self.start_transfer(runtime, state, id, plan);
@@ -214,7 +273,7 @@ impl FtpWorkspace {
     }
 
     fn start_transfer(&mut self, runtime: &Handle, state: &Arc<AppState>, id: &str, plan: TransferPlan) {
-        let TransferPlan { direction, name, entries } = plan;
+        let TransferPlan { direction, name, entries, .. } = plan;
         let (sender, progress) = tokio::sync::mpsc::unbounded_channel();
         let (result, done) = mpsc::channel();
         let state = Arc::clone(state);
@@ -282,10 +341,11 @@ impl Browser {
         let writable = ready && !self.path().is_empty() && self.path() != "This PC";
         let selected = (self.selection.len() == 1).then(|| self.selection.iter().next().copied()).flatten();
         let mut operation = None;
-        ui.horizontal(|ui| {
+        let heading = ui.horizontal(|ui| {
             chrome::title(ui, Icon::Folder, title, None);
             ui.add(egui::Label::new(subtitle).truncate());
         });
+        heading.response.on_hover_text(subtitle);
         ui.horizontal(|ui| {
             if chrome::action(ui, Icon::Up, label("Parent folder", "上级目录"), writable).clicked() {
                 let parent = if remote { self.path().rsplit_once('/').map_or("/", |(parent, _)| if parent.is_empty() { "/" } else { parent }).to_owned() }
@@ -297,22 +357,26 @@ impl Browser {
                 operation = Some(if self.path().is_empty() { Operation::Home } else { Operation::List(self.path().to_owned()) });
             }
             if chrome::action(ui, Icon::NewFolder, label("New folder", "新建文件夹"), writable).clicked() {
+                self.edit_focus = true;
                 self.edit = Some(Edit::Folder(String::new()));
             }
             if chrome::action(ui, Icon::Edit, label("Rename", "重命名"), writable && selected.is_some()).clicked() {
                 if let Some((path, name)) = selected.and_then(|index| self.entries().get(index)
                     .map(|entry| (entry.path.clone(), entry.name.clone()))) {
+                    self.edit_focus = true;
                     self.edit = Some(Edit::Rename(path, name));
                 }
             }
             if chrome::action(ui, Icon::Trash, label("Delete", "删除"), writable && selected.is_some()).clicked() {
                 if let Some((path, name, is_dir)) = selected.and_then(|index| self.entries().get(index)
                     .map(|entry| (entry.path.clone(), entry.name.clone(), entry.is_dir))) {
+                    self.edit_focus = true;
                     self.edit = Some(Edit::Delete(path, name, is_dir));
                 }
             }
         });
         let path = ui.add_enabled(ready, egui::TextEdit::singleline(&mut self.draft).hint_text(label("Directory path", "目录路径")).desired_width(f32::INFINITY));
+        path.clone().on_hover_text(self.path());
         if path.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) && !self.draft.trim().is_empty() {
             operation = Some(Operation::List(self.draft.trim().to_owned()));
         }
@@ -371,21 +435,54 @@ impl Browser {
                 Edit::Rename(..) => label("Rename", "重命名"),
                 Edit::Delete(..) => label("Delete", "删除"),
             };
+            let path = self.path().to_owned();
             let dialog = egui::Modal::new(ui.make_persistent_id("file-operation")).show(ui.ctx(), |ui| {
-                ui.set_width(300.0);
+                ui.set_width(420.0);
                 ui.heading(title);
-                let valid = match &mut edit {
-                    Edit::Folder(name) | Edit::Rename(_, name) => {
-                        ui.add(egui::TextEdit::singleline(name).hint_text(label("Name", "名称")));
-                        !matches!(name.trim(), "" | "." | "..") && !name.contains(['/', '\\', '\0'])
+                let (valid, submit_enter) = egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.weak(label("Location", "位置"));
+                     ui.add(egui::Label::new(path.as_str()).wrap());
+                     if let Edit::Rename(source, _) = &edit {
+                        ui.weak(label("Source path", "源路径"));
+                         ui.add(egui::Label::new(source.as_str()).wrap());
+                     }
+                    ui.add_space(8.0);
+                    match &mut edit {
+                        Edit::Folder(name) | Edit::Rename(_, name) => {
+                            let entry = ui.add(egui::TextEdit::singleline(name)
+                                .hint_text(label("Name", "名称")).desired_width(f32::INFINITY));
+                            if std::mem::take(&mut self.edit_focus) { entry.request_focus(); }
+                            let valid = !matches!(name.trim(), "" | "." | "..") && !name.contains(['/', '\\', '\0']);
+                            if !valid {
+                                ui.colored_label(ui.visuals().error_fg_color, label(
+                                    "Name is required and cannot be . or .., or contain /, \\, or NUL.",
+                                    "名称不能为空，不能是 . 或 ..，也不能包含 /、\\ 或 NUL。"));
+                            }
+                            (valid, entry.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                        }
+                         Edit::Delete(_, name, _) => {
+                            ui.weak(label("Item to delete", "要删除的项目"));
+                             ui.add(egui::Label::new(name.as_str()).wrap());
+                             (true, false)
+                         }
+                        }
+                }).inner;
+                ui.add_space(8.0);
+                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                     let submit = if matches!(&edit, Edit::Delete(..)) {
+                         chrome::danger_button(ui, title, valid).clicked()
+                     } else {
+                         chrome::primary(ui, title, valid).clicked()
+                     } || (valid && submit_enter);
+                    let cancel = chrome::secondary_button(ui, label("Cancel", "取消"), true);
+                    if matches!(&edit, Edit::Delete(..)) && std::mem::take(&mut self.edit_focus) {
+                        cancel.request_focus();
                     }
-                    Edit::Delete(_, name, _) => { ui.label(name.as_str()); true }
-                };
-                ui.horizontal(|ui| {
-                    if ui.button(label("Cancel", "取消")).clicked() { Some(false) }
-                    else if chrome::primary(ui, title, valid).clicked() { Some(true) }
-                    else { None }
-                }).inner
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if cancel.clicked() || (cancel.has_focus() && enter) { Some(false) }
+                    else if submit { Some(true) }
+                     else { None }
+                 }).inner
             });
             if dialog.inner == Some(true) {
                 let child = |name: &str| if remote { super::join_path(self.path(), name.trim()) }

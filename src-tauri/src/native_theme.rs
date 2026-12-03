@@ -20,6 +20,10 @@ pub(crate) struct Palette {
     menu: Color32,
     menu_border: Color32,
     pub(crate) danger: Color32,
+    pub(crate) danger_button_fill: Color32,
+    pub(crate) danger_button_text: Color32,
+    pub(crate) primary_fill: Color32,
+    pub(crate) primary_text: Color32,
     pub(crate) warning: Color32,
 }
 
@@ -32,31 +36,45 @@ const fn color(value: u32) -> Color32 {
     Color32::from_rgb(red, green, blue)
 }
 
+fn active_theme_id() -> egui::Id {
+    egui::Id::unique("native-theme-active")
+}
+
+pub(crate) fn palette_for_context(ctx: &egui::Context) -> Palette {
+    let theme = ctx.data(|data| data.get_temp::<Theme>(active_theme_id()).unwrap_or_default());
+    palette(theme)
+}
+
 pub(crate) fn palette(theme: Theme) -> Palette {
     let (chrome, panel, editor, field, active, hover, border, strong_border, text, muted,
-        accent, menu, menu_border, danger, warning) = match theme {
+        accent, menu, menu_border, danger, danger_button_fill, danger_button_text,
+        primary_fill, primary_text, warning) = match theme {
         Theme::Dark => (
             0x181818, 0x181818, 0x1f1f1f, 0x313131, 0x04395e, 0x2a2d2e, 0x2b2b2b,
-            0x3c3c3c, 0xe6e6e6, 0xb0b0b0, 0x0078d4, 0x202020, 0x3f3f3f, 0xf85149, 0xcca700,
+            0x3c3c3c, 0xe6e6e6, 0xb0b0b0, 0x0078d4, 0x202020, 0x3f3f3f, 0xf85149,
+            0xa61b1b, 0xffffff, 0x0078d4, 0xffffff, 0xcca700,
         ),
         Theme::Light => (
             0xf8f8f8, 0xf8f8f8, 0xffffff, 0xffffff, 0xe8e8e8, 0xf2f2f2, 0xe5e5e5,
-            0xcecece, 0x3b3b3b, 0x616161, 0x005fb8, 0xffffff, 0xd6d6d6, 0xcd3131, 0xbf8803,
+            0xcecece, 0x3b3b3b, 0x616161, 0x005fb8, 0xffffff, 0xd6d6d6, 0xcd3131,
+            0xa61b1b, 0xffffff, 0x005fb8, 0xffffff, 0x805900,
         ),
         Theme::SerialxDark => (
             0x0f1116, 0x0e1015, 0x0b0d11, 0x13161c, 0x34365e, 0x181b23, 0x1f232c,
-            0x252a34, 0xb2b8c4, 0x767d8c, 0x8b87ff, 0x171b22, 0x2b313c, 0xef8a83, 0xe0b070,
+            0x252a34, 0xb2b8c4, 0x767d8c, 0x8b87ff, 0x171b22, 0x2b313c, 0xef8a83,
+            0xa61b1b, 0xffffff, 0x8b87ff, 0x11131b, 0xe0b070,
         ),
         Theme::SerialxLight => (
             0xf4f4f2, 0xfbfbf9, 0xffffff, 0xffffff, 0xe7e7e2, 0xf0f0ec, 0xe4e4e0,
-            0xdededa, 0x3b3b42, 0x86868f, 0x5b57d8, 0xffffff, 0xdededa, 0xcb4b40, 0xa8730f,
+            0xdededa, 0x3b3b42, 0x86868f, 0x5b57d8, 0xffffff, 0xdededa, 0xc24130,
+            0xa61b1b, 0xffffff, 0x5b57d8, 0xffffff, 0x755000,
         ),
     };
     let (gutter_time, gutter_line, gutter_cursor) = match theme {
-        Theme::Dark => (0x5a5d63, 0x6e7681, 0x75beff),
-        Theme::Light => (0xa3a8ae, 0x6e7681, 0x005fb8),
-        Theme::SerialxDark => (0x555c6a, 0x767d8c, 0xa3a0ff),
-        Theme::SerialxLight => (0xacacb4, 0x86868f, 0x5b57d8),
+        Theme::Dark => (0x6e7681, 0x6e7681, 0x75beff),
+        Theme::Light => (0x616161, 0x6e7681, 0x005fb8),
+        Theme::SerialxDark => (0x6e7681, 0x767d8c, 0xa3a0ff),
+        Theme::SerialxLight => (0x616161, 0x86868f, 0x5b57d8),
     };
     Palette {
         chrome: color(chrome),
@@ -76,6 +94,10 @@ pub(crate) fn palette(theme: Theme) -> Palette {
         menu: color(menu),
         menu_border: color(menu_border),
         danger: color(danger),
+        danger_button_fill: color(danger_button_fill),
+        danger_button_text: color(danger_button_text),
+        primary_fill: color(primary_fill),
+        primary_text: color(primary_text),
         warning: color(warning),
     }
 }
@@ -113,15 +135,16 @@ pub(crate) fn terminal_theme(theme: Theme) -> egui_xterm::Theme {
 }
 
 pub(crate) fn apply_visuals(ctx: &egui::Context, theme: Theme, font_size: u8) {
+    ctx.data_mut(|data| data.insert_temp(active_theme_id(), theme));
     let colors = palette(theme);
     let (mode, mut visuals) = match theme {
         Theme::Light | Theme::SerialxLight => (egui::Theme::Light, egui::Visuals::light()),
         Theme::Dark | Theme::SerialxDark => (egui::Theme::Dark, egui::Visuals::dark()),
     };
     visuals.panel_fill = colors.panel;
-    visuals.window_fill = colors.menu;
-    visuals.window_stroke = Stroke::new(1.0, colors.menu_border);
-    visuals.window_corner_radius = 10.into();
+    visuals.window_fill = colors.panel;
+    visuals.window_stroke = Stroke::new(1.0, colors.strong_border);
+    visuals.window_corner_radius = 12.into();
     visuals.menu_corner_radius = 5.into();
     visuals.extreme_bg_color = colors.field;
     visuals.faint_bg_color = colors.editor;
@@ -155,6 +178,7 @@ pub(crate) fn apply_visuals(ctx: &egui::Context, theme: Theme, font_size: u8) {
         style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(size - 1.0));
         style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(size + 2.0));
         style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(size));
+        style.spacing.window_margin = egui::Margin::same(16);
         style.spacing.item_spacing = egui::vec2(6.0, 4.0);
         style.spacing.button_padding = egui::vec2(7.0, 3.0);
         style.spacing.indent = 12.0;

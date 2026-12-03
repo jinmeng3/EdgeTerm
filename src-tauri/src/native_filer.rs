@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use crate::model::{DirListing, FileEntry};
 use crate::native_panel_style::{self as chrome, Icon};
 
+/// Popup menus share a fixed width; clipped values expose their full value on hover.
+ const MENU_WIDTH: f32 = 224.0;
 /// The Filer only spends width on the SIZE column when the panel is this wide.
-const SIZE_COLUMN_MIN_WIDTH: f32 = 300.0;
+ const SIZE_COLUMN_MIN_WIDTH: f32 = 300.0;
 
 #[derive(Default)]
 pub(crate) struct FileTypeahead {
@@ -374,7 +376,7 @@ impl NativeFilerPanel {
                 } else {
                     let overflow = chrome::quick_button(ui, t("More"), false, true);
                     egui::Popup::from_toggle_button_response(&overflow).show(|ui| {
-                        ui.set_min_width(208.0);
+                        ui.set_width(MENU_WIDTH);
                         if menu_action_icon(ui, t("Upload files or folders"), writable, Icon::Upload) { action = Some(NativeFilerAction::Upload { directory: current_path.to_owned() }); }
                         if menu_action_icon(ui, t("Download file or folder"), first.is_some() && !busy, Icon::Download) { action = Some(NativeFilerAction::Download(chosen(&entries, &self.selection).into_iter().cloned().collect())); }
                         if menu_action_icon(ui, t("Refresh"), !busy, Icon::Refresh) { action = Some(NativeFilerAction::Refresh); }
@@ -414,6 +416,7 @@ impl NativeFilerPanel {
                     .frame(egui::Frame::NONE.fill(visuals.extreme_bg_color).corner_radius(5)
                         .inner_margin(egui::Margin::symmetric(6, 0)))
                     .desired_width(width).min_size(egui::vec2(width, row_height)));
+                field.clone().on_hover_text(current_path);
                 let border = if field.has_focus() { ui.visuals().selection.stroke.color }
                     else if field.hovered() { ui.visuals().widgets.inactive.bg_stroke.color }
                     else { egui::Color32::TRANSPARENT };
@@ -426,10 +429,10 @@ impl NativeFilerPanel {
                     action = Some(NativeFilerAction::Navigate(self.path_draft.clone()));
                 }
                 field.context_menu(|ui| {
-                    ui.set_min_width(208.0);
+                    ui.set_width(MENU_WIDTH);
                     for (label, path) in breadcrumbs(current_path) {
                         let label = if drives_root && path == current_path { t("This PC") } else { &label };
-                        if menu_action(ui, label, !busy) {
+                        if menu_action_tooltip(ui, label, &path, !busy) {
                             action = Some(NativeFilerAction::Navigate(path));
                         }
                     }
@@ -457,7 +460,7 @@ impl NativeFilerPanel {
 
                     let background = ui.interact(ui.max_rect(), list_id, egui::Sense::click());
                     background.context_menu(|ui| {
-                        ui.set_min_width(208.0);
+                        ui.set_width(MENU_WIDTH);
                         let mut next_sort = None;
                         let mut next_direction = None;
                         sort_menu(ui, self.sort, self.descending, |key| t(key).to_owned(),
@@ -549,7 +552,7 @@ impl NativeFilerPanel {
                             if !busy && row.double_clicked() { action = Some(open_entry(entry)); }
                             if !busy && row.drag_started() { action = Some(NativeFilerAction::DragOut { path: entry.path.clone(), is_dir: entry.is_dir }); }
                             row.context_menu(|ui| {
-                                ui.set_min_width(208.0);
+                                ui.set_width(MENU_WIDTH);
                                 let picked = chosen(&entries, &self.selection);
                                 if picked.len() > 1 {
                                     if remote && menu_action_icon(ui, &t("Download {count} items").replace("{count}", &picked.len().to_string()), !busy, Icon::Download) {
@@ -574,9 +577,12 @@ impl NativeFilerPanel {
                                         if menu_action_icon(ui, t("Open With…"), !busy, Icon::ExternalLink) { open_with(None); }
                                     } else {
                                         ui.add_enabled_ui(!busy, |ui| crate::native_titlebar::menu_submenu_icon(ui, t("Open With"), Icon::ExternalLink, |ui| {
-                                            ui.set_min_width(208.0);
+                                            ui.set_width(MENU_WIDTH);
                                             for application in open_with_apps {
-                                                if menu_action(ui, &application_label(application), !busy) { open_with(Some(application.clone())); }
+                                                let label = application_label(application);
+                                                let response = crate::native_titlebar::menu_action(ui, &label, None, !busy);
+                                                response.clone().on_hover_text(application.display().to_string());
+                                                if response.clicked() { ui.close(); open_with(Some(application.clone())); }
                                             }
                                             ui.separator();
                                             if menu_action(ui, t("Other…"), !busy) { open_with(None); }
@@ -616,19 +622,34 @@ impl NativeFilerPanel {
                 NameDialogKind::Rename => (t("Rename"), t("Rename")),
             };
             let modal = egui::Modal::new(egui::Id::unique("native-filer-name-dialog")).show(ui.ctx(), |ui| {
-                ui.set_width(320.0);
                 ui.heading(title);
-                ui.weak(current_path);
-                ui.add_space(6.0);
-                let entry = ui.add(egui::TextEdit::singleline(&mut dialog.value).hint_text(t("Name")).desired_width(f32::INFINITY));
-                if std::mem::take(&mut dialog.autofocus) { entry.request_focus(); }
-                let name = dialog.value.trim();
-                let valid = !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0']);
-                ui.add_space(6.0);
+                ui.set_width(420.0);
+                let (valid, submit_enter) = egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.weak(t("Location"));
+                    ui.add(egui::Label::new(current_path).wrap());
+                    if dialog.kind == NameDialogKind::Rename {
+                        if let Some(path) = &dialog.source_path {
+                            ui.weak(t("Source path"));
+                            ui.add(egui::Label::new(path).wrap());
+                        }
+                    }
+                    ui.add_space(8.0);
+                    let entry = ui.add(egui::TextEdit::singleline(&mut dialog.value)
+                        .hint_text(t("Name")).desired_width(f32::INFINITY));
+                    if std::mem::take(&mut dialog.autofocus) { entry.request_focus(); }
+                    let name = dialog.value.trim();
+                    let valid = !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0']);
+                    if !valid {
+                        ui.colored_label(ui.visuals().error_fg_color,
+                            t("Name is required, cannot be . or .., and cannot contain /, \\, or NUL."));
+                    }
+                    (valid, entry.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                }).inner;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let submit = chrome::primary(ui, verb, valid).clicked()
-                        || (valid && entry.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    if submit { Some(true) } else if ui.button(t("Cancel")).clicked() { Some(false) } else { None }
+                    let submit = chrome::primary(ui, verb, valid).clicked() || submit_enter;
+                    if submit { Some(true) }
+                    else if chrome::secondary_button(ui, t("Cancel"), true).clicked() { Some(false) }
+                    else { None }
                 }).inner
             });
             match modal.inner.or_else(|| modal.should_close().then_some(false)) {
@@ -733,6 +754,12 @@ fn menu_action(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     if clicked { ui.close(); }
     clicked
 }
+fn menu_action_tooltip(ui: &mut egui::Ui, label: &str, tooltip: &str, enabled: bool) -> bool {
+    let response = crate::native_titlebar::menu_action(ui, label, None, enabled);
+    response.clone().on_hover_text(tooltip);
+    if response.clicked() { ui.close(); }
+    response.clicked()
+}
 fn menu_action_icon(ui: &mut egui::Ui, label: &str, enabled: bool, icon: Icon) -> bool {
     let clicked = crate::native_titlebar::menu_action_icon(ui, label, None, enabled, icon).clicked();
     if clicked { ui.close(); }
@@ -740,7 +767,7 @@ fn menu_action_icon(ui: &mut egui::Ui, label: &str, enabled: bool, icon: Icon) -
 }
 fn sort_menu(ui: &mut egui::Ui, sort: FilerSort, descending: bool, t: impl Fn(&str) -> String,
     mut set_sort: impl FnMut(FilerSort), mut set_direction: impl FnMut(bool)) {
-    ui.set_min_width(208.0);
+    ui.set_width(MENU_WIDTH);
     ui.weak(t("Sort by"));
     for (key, label) in [(FilerSort::Name, t("Name")), (FilerSort::Size, t("Size")), (FilerSort::Modified, t("Modified"))] {
         if crate::native_titlebar::menu_radio(ui, sort == key, &label).clicked() { set_sort(key); ui.close(); }

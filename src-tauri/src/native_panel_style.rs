@@ -147,6 +147,7 @@ fn translate_chinese(text: &str) -> &str {
         "Enter to confirm · Esc to cancel" => "Enter 确认 · Esc 取消",
         "NAME" => "名称",
         "Name" => "名称",
+        "Name is required, cannot be . or .., and cannot contain /, \\, or NUL." => "名称不能为空，不能是 . 或 ..，也不能包含 /、\\ 或 NUL。",
         "New" => "新建",
         "New File" => "新建文件",
         "New File…" => "新建文件…",
@@ -374,12 +375,38 @@ pub(crate) fn empty(ui: &mut Ui, message: &str) {
     ui.vertical_centered(|ui| { ui.weak(message); });
 }
 
-pub(crate) fn primary(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let fill = ui.visuals().selection.bg_fill;
-    ui.add_enabled(enabled, egui::Button::new(label).fill(fill).min_size(egui::vec2(68.0, 28.0)))
+fn sized_button(ui: &mut Ui, label: &str, enabled: bool, fill: Color32, foreground: Color32, stroke: Color32) -> Response {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(text_size(ui, 0.0)), foreground);
+    let size = egui::vec2((galley.size().x + 20.0).max(68.0), 28.0);
+    let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let visuals = ui.visuals();
+    let fill = if enabled { fill } else { visuals.faint_bg_color };
+    ui.painter().rect_filled(rect, 5.0, fill);
+    let edge = if enabled && response.hovered() { visuals.widgets.hovered.bg_stroke.color } else { stroke };
+    ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect.expand(1.0), 6.0, visuals.selection.stroke, egui::StrokeKind::Outside);
+    }
+    let foreground = if enabled { foreground } else { visuals.weak_text_color() };
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, foreground);
+    response
 }
 
+pub(crate) fn primary(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    let colors = crate::native_theme::palette_for_context(ui.ctx());
+    sized_button(ui, label, enabled, colors.primary_fill, colors.primary_text, colors.accent)
+}
+
+pub(crate) fn danger_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    let colors = crate::native_theme::palette_for_context(ui.ctx());
     sized_button(ui, label, enabled, colors.danger_button_fill, colors.danger_button_text, colors.danger)
+}
+
+pub(crate) fn secondary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    let visuals = ui.visuals();
+    sized_button(ui, label, enabled, visuals.widgets.inactive.weak_bg_fill, visuals.text_color(), visuals.widgets.inactive.bg_stroke.color)
+}
+
 /// A small bordered text button for the Sender's one-row quick bar.
 pub(crate) fn quick_button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Response {
     let accent = color(if ui.visuals().dark_mode { 0xff9f66 } else { 0xc2410c });
@@ -434,20 +461,24 @@ pub(crate) fn select_toggle(ui: &mut Ui, label: &str, max_width: f32) -> Respons
 
 pub(crate) fn confirm(ctx: &egui::Context, id: &'static str, title: &str, target: &str, description: &str) -> Option<bool> {
     let modal = egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
-        ui.set_width(340.0);
+        ui.set_width(360.0);
         ui.heading(title);
-        ui.add_space(5.0);
+        ui.add_space(10.0);
         ui.strong(target);
+        ui.add_space(6.0);
         ui.weak(description);
-        ui.add_space(8.0);
+        ui.add_space(16.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let danger = ui.visuals().error_fg_color;
-            let delete = ui.add(egui::Button::new(egui::RichText::new(tr(ctx, "Delete")).color(danger))
-                .fill(danger.gamma_multiply(0.12)).min_size(egui::vec2(68.0, 28.0)));
-            let cancel = ui.button(tr(ctx, "Cancel"));
-            if delete.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let delete = danger_button(ui, tr(ctx, "Delete"), true);
+            ui.add_space(2.0);
+            let cancel = secondary_button(ui, tr(ctx, "Cancel"), true);
+            if !delete.has_focus() && !cancel.has_focus() {
+                cancel.request_focus();
+            }
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if delete.clicked() || (enter && delete.has_focus()) {
                 Some(true)
-            } else if cancel.clicked() {
+            } else if cancel.clicked() || (enter && cancel.has_focus()) {
                 Some(false)
             } else {
                 None
