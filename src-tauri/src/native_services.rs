@@ -6,7 +6,6 @@ use crate::remote_edit::RemoteEdits;
 use crate::session::auth::{AuthPrompter, AuthPrompts};
 use crate::session::recording::Recorder;
 use crate::session::ssh::{ConnectOutcome, SftpConnectOutcome};
-use crate::session::transfer::Transfers;
 use crate::session::{self, SessionCommand, SessionHandle, SessionManager};
 use crate::store::Store;
 use std::path::Path;
@@ -16,7 +15,6 @@ pub struct AppState {
     pub store: Store,
     pub remote_edits: RemoteEdits,
     pub auth_prompts: AuthPrompts,
-    pub transfers: Transfers,
 }
 
 pub async fn open_session_native(

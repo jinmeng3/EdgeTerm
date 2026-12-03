@@ -187,10 +187,8 @@ pub(crate) async fn transfer_batch(
     direction: TransferDirection,
     files: Vec<(String, String, bool)>,
     progress: TransferProgressSender,
-    transfer_id: String,
 ) -> Result<()> {
-    let active = state.transfers.begin(Some(transfer_id));
-    let cancel = active.flag();
+    let cancel = CancelFlag::default();
     for (local, remote, is_dir) in files {
         cancel.check()?;
         transfer_one(state, session_id, direction, local, remote, is_dir, progress.clone(), cancel.clone()).await?;

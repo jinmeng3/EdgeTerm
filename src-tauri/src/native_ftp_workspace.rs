@@ -219,7 +219,7 @@ impl FtpWorkspace {
         let state = Arc::clone(state);
         let id = id.to_owned();
         runtime.spawn(async move {
-            let outcome = files::transfer_batch(&state, &id, direction, entries, sender, uuid::Uuid::new_v4().to_string()).await;
+            let outcome = files::transfer_batch(&state, &id, direction, entries, sender).await;
             let _ = result.send(outcome);
         });
         self.transfer = Some(Transfer { name, progress, done, current: TransferProgress { transferred: 0, total: 0 } });

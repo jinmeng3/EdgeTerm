@@ -317,7 +317,6 @@ impl NativeApp {
             store: Store::load(),
             remote_edits: Default::default(),
             auth_prompts: Default::default(),
-            transfers: Default::default(),
         });
         let profiles = state.store.list();
         let serial_ports = crate::session::serial::list_ports().unwrap_or_default();
