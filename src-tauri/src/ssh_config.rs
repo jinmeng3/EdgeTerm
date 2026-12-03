@@ -631,6 +631,8 @@ pub fn import(
     selected: &[String],
     group_id: Option<String>,
     context: &Context,
+    include_new: bool,
+    include_existing: bool,
 ) -> Result<SshImportSummary> {
     let mut summary = SshImportSummary::default();
     let index_of = |alias: &str| {
@@ -639,9 +641,14 @@ pub fn import(
             .position(|entry| entry.alias.eq_ignore_ascii_case(alias))
     };
 
+    let profiles = store.list();
+    let allowed = entries.iter().map(|entry| {
+        let existing = matching_profile(&profiles, &entry.alias, &entry.host, entry.port, &entry.username).is_some();
+        if existing { include_existing } else { include_new }
+    }).collect::<Vec<_>>();
     let mut needed = vec![false; entries.len()];
     for alias in selected {
-        if let Some(index) = index_of(alias) {
+        if let Some(index) = index_of(alias).filter(|index| allowed[*index]) {
             needed[index] = true;
         }
     }
@@ -655,7 +662,7 @@ pub fn import(
             }
             if let Some(hop) = single_hop(&entries[index]) {
                 let (_, host, _) = parse_hop(hop);
-                if let Some(target) = index_of(&host).filter(|target| !needed[*target]) {
+                if let Some(target) = index_of(&host).filter(|target| allowed[*target] && !needed[*target]) {
                     needed[target] = true;
                     changed = true;
                 }
@@ -715,22 +722,24 @@ pub fn import(
             continue;
         };
         let (user, host, port) = parse_hop(hop);
-        let hop_id = match index_of(&host).and_then(|target| ids[target].clone()) {
-            Some(id) => id,
-            None => match literal_hop_profile(store, &user, &host, port, &group_id, context) {
-                Ok((hop_id, created)) => {
-                    if created {
-                        summary.jump_hosts += 1;
-                    }
-                    hop_id
+        let hop_id = if let Some(target) = index_of(&host) {
+            ids[target].clone()
+        } else {
+            match literal_hop_profile(store, &user, &host, port, &group_id, context, include_new, include_existing) {
+                Ok(Some((hop_id, created))) => {
+                    if created { summary.jump_hosts += 1; }
+                    Some(hop_id)
                 }
+                Ok(None) => None,
                 Err(error) => {
-                    summary
-                        .warnings
-                        .push(format!("{}: jump host {hop}: {error}", entry.alias));
+                    summary.warnings.push(format!("{}: jump host {hop}: {error}", entry.alias));
                     continue;
                 }
-            },
+            }
+        };
+        let Some(hop_id) = hop_id else {
+            summary.warnings.push(format!("{}: jump host {hop} was excluded by import categories", entry.alias));
+            continue;
         };
         if let Err(error) = link_jump(store, id, &hop_id, true) {
             summary.warnings.push(format!("{}: {error}", entry.alias));
@@ -758,11 +767,16 @@ fn literal_hop_profile(
     port: u16,
     group_id: &Option<String>,
     context: &Context,
-) -> Result<(String, bool)> {
+    include_new: bool,
+    include_existing: bool,
+) -> Result<Option<(String, bool)>> {
     let username = user.clone().unwrap_or_else(|| context.local_user.clone());
     let profiles = store.list();
     if let Some(existing) = matching_profile(&profiles, "", host, port, &username) {
-        return Ok((existing.id.clone(), false));
+        return Ok(include_existing.then(|| (existing.id.clone(), false)));
+    }
+    if !include_new {
+        return Ok(None);
     }
     let (auth, private_key_path) = match &context.default_identity {
         Some(key) => (AuthKind::PublicKey, Some(key.clone())),
@@ -780,7 +794,7 @@ fn literal_hop_profile(
         existing_name: None,
     };
     let saved = store.save(new_profile(&entry, group_id.clone()))?;
-    Ok((saved.id, true))
+    Ok(Some((saved.id, true)))
 }
 
 /// Points `id` at `jump_id`; with `replace` false only where it has no jump

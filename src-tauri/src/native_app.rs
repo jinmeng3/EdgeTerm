@@ -289,6 +289,8 @@ pub struct NativeApp {
     pending_ssh_import: Option<(
         crate::ssh_config::SshConfigPreview,
         Vec<bool>,
+        bool,
+        bool,
         Option<String>,
     )>,
     import_settings: bool,
@@ -848,38 +850,31 @@ impl NativeApp {
         match crate::ssh_config::preview(&self.state.store, &path, &context) {
             Ok(preview) => {
                 let selected = vec![true; preview.entries.len()];
-                self.pending_ssh_import = Some((preview, selected, None));
+                self.pending_ssh_import = Some((preview, selected, true, true, None));
             }
             Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not read SSH config: {error}") }),
         }
     }
 
     fn apply_ssh_config_import(&mut self) {
-        let Some((preview, selected, group_id)) = self.pending_ssh_import.take() else {
+        let Some((preview, selected, include_new, include_existing, group_id)) = self.pending_ssh_import.take() else {
             return;
         };
-        let aliases = preview
-            .entries
-            .iter()
-            .zip(selected)
-            .filter_map(|(entry, selected)| selected.then(|| entry.alias.clone()))
-            .collect::<Vec<_>>();
+        let aliases = preview.entries.iter().zip(selected).filter_map(|(entry, selected)| {
+            (selected && if entry.existing_id.is_some() { include_existing } else { include_new })
+                .then(|| entry.alias.clone())
+        }).collect::<Vec<_>>();
         let context = crate::ssh_config::Context::from_environment();
         let result = crate::ssh_config::parse_file(std::path::Path::new(&preview.path), &context)
-            .and_then(|entries| {
-                crate::ssh_config::import(&self.state.store, &entries, &aliases, group_id, &context)
-            });
+            .and_then(|entries| crate::ssh_config::import(&self.state.store, &entries, &aliases, group_id, &context, include_new, include_existing));
         match result {
             Ok(summary) => {
                 self.refresh_profiles();
                 let warning = summary.warnings.first().map(String::as_str).unwrap_or("");
                 self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: format!(
                     "Imported {} SSH profiles, updated {}, added {} jump hosts{}{}",
-                    summary.added,
-                    summary.updated,
-                    summary.jump_hosts,
-                    if warning.is_empty() { "" } else { ": " },
-                    warning
+                    summary.added, summary.updated, summary.jump_hosts,
+                    if warning.is_empty() { "" } else { ": " }, warning
                 ) });
             }
             Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not import SSH config: {error}") }),
@@ -2580,55 +2575,45 @@ impl eframe::App for NativeApp {
             .filter(|group| group.kind == crate::model::SessionKind::Ssh)
             .collect();
         let mut ssh_decision = None;
-        if let Some((preview, selected, group_id)) = self.pending_ssh_import.as_mut() {
+        if let Some((preview, selected, include_new, include_existing, group_id)) = self.pending_ssh_import.as_mut() {
             egui::Window::new(tr("Import OpenSSH config", "导入 OpenSSH 配置"))
                 .collapsible(false)
                 .default_width(560.0)
                 .show(&ctx, |ui| {
                     ui.label(&preview.path);
-                    egui::ScrollArea::vertical()
-                        .max_height(320.0)
-                        .show(ui, |ui| {
-                            for (entry, selected) in preview.entries.iter().zip(selected.iter_mut())
-                            {
-                                let status = if entry.existing_id.is_some() {
-                                    tr(" (update existing)", "（更新已有会话）")
-                                } else {
-                                    ""
-                                };
-                                ui.checkbox(
-                                    selected,
-                                    format!(
-                                        "{}  {}@{}:{}{}",
-                                        entry.alias, entry.username, entry.host, entry.port, status
-                                    ),
-                                );
-                            }
-                        });
-                    let group_name = group_id
-                        .as_ref()
-                        .and_then(|id| ssh_groups.iter().find(|group| &group.id == id))
-                        .map(|group| group.name.as_str())
-                        .unwrap_or(tr("No group", "无分组"));
-                    egui::ComboBox::from_label(tr("Save under group", "保存到分组"))
-                        .selected_text(group_name)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(group_id, None, tr("No group", "无分组"));
-                            for group in &ssh_groups {
-                                ui.selectable_value(group_id, Some(group.id.clone()), &group.name);
-                            }
-                        });
+                    let new_count = preview.entries.iter().zip(selected.iter()).filter(|(entry, checked)| entry.existing_id.is_none() && **checked).count();
+                    let update_count = preview.entries.iter().zip(selected.iter()).filter(|(entry, checked)| entry.existing_id.is_some() && **checked).count();
                     ui.horizontal(|ui| {
-                        let any_selected = selected.iter().any(|selected| *selected);
-                        if ui
-                            .add_enabled(any_selected, egui::Button::new(tr("Import selected", "导入选中项")))
-                            .clicked()
-                        {
+                        ui.checkbox(include_new, tr("Include new", "包含新会话"));
+                        ui.checkbox(include_existing, tr("Update existing", "更新已有会话"));
+                    });
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (entry, selected) in preview.entries.iter().zip(selected.iter_mut()) {
+                            let existing = entry.existing_id.is_some();
+                            let category_enabled = if existing { *include_existing } else { *include_new };
+                            let status = if existing { tr(" (update existing)", "（更新已有会话）") } else { "" };
+                            ui.add_enabled_ui(category_enabled, |ui| {
+                                ui.checkbox(selected, format!("{}  {}@{}:{}{}", entry.alias, entry.username, entry.host, entry.port, status));
+                            });
+                        }
+                    });
+                    let group_name = group_id.as_ref().and_then(|id| ssh_groups.iter().find(|group| &group.id == id))
+                        .map(|group| group.name.as_str()).unwrap_or(tr("No group", "无分组"));
+                    egui::ComboBox::from_label(tr("Save under group", "保存到分组"))
+                        .selected_text(group_name).show_ui(ui, |ui| {
+                            ui.selectable_value(group_id, None, tr("No group", "无分组"));
+                            for group in &ssh_groups { ui.selectable_value(group_id, Some(group.id.clone()), &group.name); }
+                        });
+                    let selected_new = if *include_new { new_count } else { 0 };
+                    let selected_updates = if *include_existing { update_count } else { 0 };
+                    let selected_total = selected_new + selected_updates;
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}: {selected_total}  ·  {}: {selected_new}  ·  {}: {selected_updates}",
+                            tr("Selected", "已选"), tr("New", "新增"), tr("Updates", "更新")));
+                        if ui.add_enabled(selected_total > 0, egui::Button::new(tr("Import selected", "导入选中项"))).clicked() {
                             ssh_decision = Some(true);
                         }
-                        if ui.button(tr("Cancel", "取消")).clicked() {
-                            ssh_decision = Some(false);
-                        }
+                        if ui.button(tr("Cancel", "取消")).clicked() { ssh_decision = Some(false); }
                     });
                 });
         }
@@ -2978,7 +2963,7 @@ impl eframe::App for NativeApp {
         if let Some(id) = zmodem_cancel {
             self.cancel_zmodem(&id);
         }
-        self.show_xmodem_progress(&ctx, use_zh);
+        self.show_transfer_progress(&ctx, use_zh);
         if let Some(prompt) = self.auth_prompts.front().map(|(prompt, _)| prompt.clone()) {
             if let Some((_, answers)) = self.auth_prompts.front_mut() {
                 let modal_id = egui::Id::unique(("native-auth-prompt", &prompt.id));

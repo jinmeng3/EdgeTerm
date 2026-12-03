@@ -2122,6 +2122,8 @@ Host unrelated
         &["api".to_string()],
         Some(group.id.clone()),
         &context,
+        true,
+        true,
     )
     .expect("import");
     assert_eq!(
@@ -2183,7 +2185,7 @@ Host unrelated
     assert_eq!(literal.jump_profile_id, None);
 
     // Importing again changes nothing: the alias and its jump host match.
-    let again = ssh_config::import(&store, &entries, &["api".to_string()], None, &context)
+    let again = ssh_config::import(&store, &entries, &["api".to_string()], None, &context, true, true)
         .expect("import again");
     assert_eq!(
         (again.added, again.updated, again.jump_hosts),
@@ -2191,6 +2193,85 @@ Host unrelated
         "api updated in place; its literal jump host already exists"
     );
     assert_eq!(store.list().len(), 2, "just api and its one jump host");
+}
+
+#[test]
+fn ssh_config_import_filters_named_and_literal_jump_dependencies_by_category() {
+    let dir = temp_dir("ssh-import-filter");
+    let store = Store::load_from(dir.join("sessions.json"));
+    let context = ssh_context(&dir);
+
+    let mut named_hop = profile(SessionKind::Ssh);
+    named_hop.name = "bastion".into();
+    named_hop.host = Some("10.0.0.1".into());
+    named_hop.username = Some("gate".into());
+    store.save(named_hop).expect("save named hop");
+
+    let mut literal_hop = profile(SessionKind::Ssh);
+    literal_hop.name = "literal hop".into();
+    literal_hop.host = Some("10.0.0.2".into());
+    literal_hop.port = Some(2022);
+    literal_hop.username = Some("ops".into());
+    store.save(literal_hop).expect("save literal hop");
+
+    let initial = ssh_config::parse_text(
+        "Host bastion\n  HostName 10.0.0.1\n  User gate\n\
+         Host api\n  HostName api.example.com\n  User svc\n  ProxyJump bastion\n\
+         Host api-literal\n  HostName literal.example.com\n  User svc\n  ProxyJump ops@10.0.0.2:2022\n",
+        &context,
+    );
+    let initial_summary = ssh_config::import(
+        &store,
+        &initial,
+        &["api".to_string(), "api-literal".to_string()],
+        None,
+        &context,
+        true,
+        false,
+    )
+    .expect("import new roots while excluding existing hops");
+    assert_eq!(
+        (initial_summary.added, initial_summary.updated, initial_summary.jump_hosts),
+        (2, 0, 0)
+    );
+    assert_eq!(initial_summary.warnings.len(), 2);
+    let profiles = store.list();
+    for alias in ["api", "api-literal"] {
+        let root = profiles.iter().find(|profile| profile.name == alias).expect("imported root");
+        assert_eq!(root.jump_profile_id, None, "excluded hop must not be linked");
+    }
+
+    let later = ssh_config::parse_text(
+        "Host new-hop\n  HostName 10.0.0.3\n  User gate\n\
+         Host api\n  HostName api.updated.example.com\n  User svc\n  ProxyJump new-hop\n\
+         Host api-literal\n  HostName literal.updated.example.com\n  User svc\n  ProxyJump ops@10.0.0.4:2022\n",
+        &context,
+    );
+    let later_summary = ssh_config::import(
+        &store,
+        &later,
+        &["api".to_string(), "api-literal".to_string()],
+        None,
+        &context,
+        false,
+        true,
+    )
+    .expect("update existing roots while excluding new hops");
+    assert_eq!(
+        (later_summary.added, later_summary.updated, later_summary.jump_hosts),
+        (0, 2, 0)
+    );
+    assert_eq!(later_summary.warnings.len(), 2);
+    let profiles = store.list();
+    for alias in ["api", "api-literal"] {
+        let root = profiles.iter().find(|profile| profile.name == alias).expect("updated root");
+        assert_eq!(root.jump_profile_id, None, "excluded hop must not be linked");
+    }
+    assert!(!profiles.iter().any(|profile| {
+        matches!(profile.host.as_deref(), Some("10.0.0.3" | "10.0.0.4"))
+    }));
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -2219,6 +2300,8 @@ Host db
         &["web".to_string(), "db".to_string()],
         None,
         &context,
+        true,
+        true,
     )
     .expect("import");
     assert_eq!(
