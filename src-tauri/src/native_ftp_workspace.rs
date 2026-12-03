@@ -341,9 +341,9 @@ impl Browser {
                 let color = if entry.is_dir { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
                 crate::native_file_icons::draw(ui, egui::pos2(rect.left() + 12.0, rect.center().y), entry);
                 let split = rect.right() - rect.width().min(240.0) * 0.28;
-                chrome::row_text(ui, rect.with_min_x(rect.left() + 27.0).with_max_x(split), &entry.name, 12.0, color, false);
+                chrome::row_text(ui, rect.with_min_x(rect.left() + 27.0).with_max_x(split), &entry.name, chrome::text_size(ui, -1.0), color, false);
                 if !entry.is_dir {
-                    chrome::row_text(ui, rect.with_min_x(split).with_max_x(rect.right() - 4.0), &format_bytes(entry.size), 11.0, ui.visuals().weak_text_color(), true);
+                    chrome::row_text(ui, rect.with_min_x(split).with_max_x(rect.right() - 4.0), &format_bytes(entry.size), chrome::text_size(ui, -2.0), ui.visuals().weak_text_color(), true);
                 }
                 if response.clicked() && ready {
                     ui.memory_mut(|memory| memory.request_focus(list_id));

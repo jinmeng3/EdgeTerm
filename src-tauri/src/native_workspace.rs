@@ -182,7 +182,7 @@ impl NativeApp {
         let active = self.pane_active.get(pane);
         ui.painter().rect_filled(area, 0.0, colors.chrome);
         ui.painter().hline(area.x_range(), area.bottom(), Stroke::new(1.0, colors.border));
-        let font_size = ui.style().override_font_id.as_ref().map_or(12.0, |font| font.size);
+        let font_size = crate::native_panel_style::text_size(ui, 0.0);
         let font = egui::FontId::proportional(font_size);
         let number_font = egui::FontId::proportional(font_size * 0.9);
         let mut total_width = 0.0;
@@ -301,7 +301,7 @@ impl NativeApp {
                             if selected || response.contains_pointer() || close_response.hovered() {
                                 if close_response.hovered() { ui.painter().rect_filled(close, 4.0, colors.hover); }
                                 ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "×",
-                                    egui::FontId::proportional(15.0), colors.muted);
+                                    egui::FontId::proportional(crate::native_panel_style::text_size(ui, 2.0)), colors.muted);
                             }
                             if close_response.clicked() || response.clicked_by(egui::PointerButton::Middle) {
                                 *action = Some(WorkspaceAction::Close(vec![id.clone()]));
@@ -492,12 +492,12 @@ impl NativeApp {
                 ui.image((icon.id(), Vec2::splat(64.0)));
             }
             ui.add_space(14.0);
-            ui.label(egui::RichText::new("EdgeTerm").size(22.0).color(colors.muted));
+            ui.label(egui::RichText::new("EdgeTerm").size(crate::native_panel_style::text_size(ui, 9.0)).color(colors.muted));
             ui.add_space(14.0);
             let shortcut = crate::native_shortcuts::binding_label(
                 &self.preferences.shortcuts, crate::native_shortcuts::NativeShortcutCommand::NewSession,
             );
-            let body = egui::FontId::proportional(12.0);
+            let body = egui::FontId::proportional(crate::native_panel_style::text_size(ui, -1.0));
             let hint = |text| egui::RichText::new(text).font(body.clone()).color(colors.muted);
             if shortcut.is_empty() {
                 ui.label(hint("Open a new session, or pick one from the Session panel."));
@@ -507,7 +507,7 @@ impl NativeApp {
                 let text_width = ui.fonts_mut(|fonts| [lead, tail].iter().map(|text| {
                     fonts.layout_no_wrap((*text).to_owned(), body.clone(), colors.muted).size().x
                 }).sum::<f32>());
-                let key = ui.painter().layout_no_wrap(shortcut.clone(), egui::FontId::monospace(11.0), colors.muted);
+                let key = ui.painter().layout_no_wrap(shortcut.clone(), egui::FontId::monospace(crate::native_panel_style::text_size(ui, -2.0)), colors.muted);
                 let chip = key.size() + Vec2::new(10.0, 3.0);
                 let gap = 4.0;
                 let total = text_width + 2.0 * gap + chip.x;

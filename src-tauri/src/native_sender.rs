@@ -270,7 +270,7 @@ impl NativeSenderPanel {
             if visible.is_empty() {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
                 chrome::row_text(ui, rect, chrome::tr(ui.ctx(), "Save a command to add it here."),
-                    11.0, ui.visuals().weak_text_color(), false);
+                    chrome::text_size(ui, -2.0), ui.visuals().weak_text_color(), false);
             } else {
                 egui::ScrollArea::horizontal().id_salt("sender-quick-tags").max_height(26.0)
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -292,7 +292,7 @@ impl NativeSenderPanel {
         let text = first_line(&command.name);
         let (fill, stroke) = tint.map(|c| (c.gamma_multiply(0.12), egui::Stroke::new(1.0, c.gamma_multiply(0.58))))
             .unwrap_or_else(|| (ui.visuals().widgets.inactive.weak_bg_fill, ui.visuals().widgets.inactive.bg_stroke));
-        let mut text = egui::RichText::new(text).size(11.5);
+        let mut text = egui::RichText::new(text).size(chrome::text_size(ui, -1.5));
         if let Some(tint) = tint { text = text.color(tint); }
         let response = ui.add(egui::Button::new(text).min_size(egui::vec2(34.0, 24.0)).fill(fill).stroke(stroke))
             .on_hover_text(format!("{}\n{} · {}", command.text, t(ending_label(command.ending)), scope_label(ui.ctx(), &command.scope, groups, profiles)));

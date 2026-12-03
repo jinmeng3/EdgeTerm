@@ -155,7 +155,7 @@ impl Completion {
                             let text_pos = egui::pos2(label.left() + 8.0, label.center().y - galley.size().y / 2.0);
                             painter.galley(text_pos, galley, colors.text);
                             ui.painter().text(remove.center(), egui::Align2::CENTER_CENTER, "×",
-                                egui::FontId::proportional(14.0), if delete.hovered() { colors.text } else { colors.muted });
+                                egui::FontId::proportional(crate::native_panel_style::text_size(ui, 1.0)), if delete.hovered() { colors.text } else { colors.muted });
                             if delete.clicked() { action = Some(PopupKey::Forget(index)); }
                             if entry.clicked() { action = Some(PopupKey::Accept(index)); }
                         }

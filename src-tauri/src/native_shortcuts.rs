@@ -179,7 +179,7 @@ impl ShortcutDialog {
                             ui.set_max_width(286.0);
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.strong(if zh { chinese } else { english });
-                            ui.label(egui::RichText::new(if zh { hint_chinese } else { hint_english }).size(10.0).weak());
+                            ui.label(egui::RichText::new(if zh { hint_chinese } else { hint_english }).size(crate::native_panel_style::text_size(ui, -3.0)).weak());
                         });
                         let label = if self.recording == Some(command) {
                             if zh { "请按快捷键…".into() } else { "Press keys…".into() }

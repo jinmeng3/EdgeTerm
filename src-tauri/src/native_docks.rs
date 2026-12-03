@@ -212,7 +212,7 @@ impl NativeApp {
                                     ui.painter().rect_filled(slot, 0.0, colors.accent.gamma_multiply(0.2));
                                     ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER,
                                         if use_zh { "将文件或文件夹拖到此处" } else { "Drop files or folders here" },
-                                        egui::FontId::proportional(16.0), colors.text);
+                                        egui::FontId::proportional(crate::native_panel_style::text_size(ui, 3.0)), colors.text);
                                 }
                             }
                             Tool::Sender => {

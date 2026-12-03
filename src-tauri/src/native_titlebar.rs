@@ -1,5 +1,6 @@
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Pos2, Rect, ResizeDirection, Sense, Stroke, Vec2, ViewportCommand};
 
+use crate::native_panel_style::text_size;
 use crate::{native_layout::Side, native_theme::Palette};
 
 pub(super) const CUSTOM_CAPTION: bool = cfg!(any(windows, target_os = "linux"));
@@ -11,7 +12,7 @@ pub(super) fn menu(ui: &mut egui::Ui, label: &str, colors: &Palette,
         widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
         widgets.inactive.bg_stroke = Stroke::NONE;
         widgets.noninteractive.weak_bg_fill = Color32::TRANSPARENT;
-        let text = egui::RichText::new(label).size(12.0).color(colors.text);
+        let text = egui::RichText::new(label).size(text_size(ui, -1.0)).color(colors.text);
         let button = egui::Button::new(text)
             .min_size(Vec2::new(38.0, 26.0))
             .corner_radius(4);
@@ -24,8 +25,8 @@ pub(super) fn menu(ui: &mut egui::Ui, label: &str, colors: &Palette,
     }).inner
 }
 fn shortcut_fits(ui: &egui::Ui, rect: Rect, label_left: f32, label: &str, shortcut: &str) -> bool {
-    let label_width = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.0), Color32::WHITE).size().x;
-    let shortcut_width = ui.painter().layout_no_wrap(shortcut.to_owned(), FontId::proportional(10.0), Color32::WHITE).size().x;
+    let label_width = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(text_size(ui, -1.0)), Color32::WHITE).size().x;
+    let shortcut_width = ui.painter().layout_no_wrap(shortcut.to_owned(), FontId::proportional(text_size(ui, -3.0)), Color32::WHITE).size().x;
     label_left + label_width + 12.0 + shortcut_width <= rect.right() - 9.0
 }
 
@@ -39,11 +40,11 @@ pub(crate) fn menu_action(ui: &mut egui::Ui, label: &str, shortcut: Option<&str>
         ui.painter().rect_filled(rect, 6.0, visuals.selection.bg_fill);
     }
     ui.painter().text(Pos2::new(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER,
-        label, FontId::proportional(12.0), foreground);
+        label, FontId::proportional(text_size(ui, -1.0)), foreground);
     if let Some(shortcut) = shortcut.filter(|text| !text.is_empty() && shortcut_fits(ui, rect, label_left, label, text)) {
         let color = if hovered { foreground.gamma_multiply(0.75) } else { visuals.weak_text_color() };
         ui.painter().text(Pos2::new(rect.right() - 9.0, rect.center().y), Align2::RIGHT_CENTER,
-            shortcut, FontId::proportional(10.0), color);
+            shortcut, FontId::proportional(text_size(ui, -3.0)), color);
     }
     if response.clicked() { ui.close(); }
     response
@@ -72,11 +73,11 @@ pub(crate) fn menu_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, 
     }
     let foreground = if hovered { Color32::WHITE } else { visuals.text_color() };
     ui.painter().text(Pos2::new(rect.left() + 31.0, rect.center().y), Align2::LEFT_CENTER,
-        label, FontId::proportional(12.0), foreground);
+        label, FontId::proportional(text_size(ui, -1.0)), foreground);
     if let Some(shortcut) = shortcut.filter(|text| !text.is_empty() && shortcut_fits(ui, rect, label_left, label, text)) {
         let color = if hovered { foreground.gamma_multiply(0.75) } else { visuals.weak_text_color() };
         ui.painter().text(Pos2::new(rect.right() - 9.0, rect.center().y), Align2::RIGHT_CENTER,
-            shortcut, FontId::proportional(10.0), color);
+            shortcut, FontId::proportional(text_size(ui, -3.0)), color);
     }
     if response.clicked() {
         *checked = !*checked;
@@ -94,7 +95,7 @@ pub(crate) fn menu_radio(ui: &mut egui::Ui, selected: bool, label: &str) -> egui
     ui.painter().circle_stroke(center, 6.5, Stroke::new(1.0, if selected && !hovered { visuals.selection.bg_fill } else { outline }));
     if selected { ui.painter().circle_filled(center, 3.2, if hovered { Color32::WHITE } else { visuals.selection.bg_fill }); }
     ui.painter().text(Pos2::new(rect.left() + 31.0, rect.center().y), Align2::LEFT_CENTER,
-        label, FontId::proportional(12.0), if hovered { Color32::WHITE } else { visuals.text_color() });
+        label, FontId::proportional(text_size(ui, -1.0)), if hovered { Color32::WHITE } else { visuals.text_color() });
     if response.clicked() { ui.close(); }
     response
 }
@@ -155,7 +156,7 @@ pub(super) fn show(ui: &mut egui::Ui, header: Rect, left: f32, title: &str, colo
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         ui.painter().with_clip_rect(drag).text(Pos2::new(full.center().x, center_y), Align2::CENTER_CENTER,
-            title, FontId::proportional(13.0), colors.text);
+            title, FontId::proportional(text_size(ui, 0.0)), colors.text);
     }
     split
 }

@@ -365,8 +365,8 @@ impl NativeSessionPanel {
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         let title = if editor.existing { t("Edit Session") } else { t("New Session") };
-                        ui.add(egui::Label::new(egui::RichText::new(title).size(14.0).strong()).selectable(false));
-                        ui.add(egui::Label::new(egui::RichText::new(subtitle).monospace().size(11.0).weak()).selectable(false));
+                        ui.add(egui::Label::new(egui::RichText::new(title).size(chrome::text_size(ui, 1.0)).strong()).selectable(false));
+                        ui.add(egui::Label::new(egui::RichText::new(subtitle).monospace().size(chrome::text_size(ui, -2.0)).weak()).selectable(false));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if chrome::action(ui, Icon::Close, t("Close"), true).clicked() {
@@ -491,15 +491,15 @@ fn tree_row(ui: &mut egui::Ui, id: egui::Id, depth: usize, text: &str, open: Opt
     if depth == 0 && open.is_some() {
         ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).strong().color(foreground))
+                ui.add(egui::Label::new(egui::RichText::new(text).size(chrome::text_size(ui, -1.0)).strong().color(foreground))
                     .selectable(false).halign(egui::Align::Min));
             });
     } else {
-        chrome::row_text(ui, text_rect, text, if depth == 0 { 12.0 } else { 12.5 }, foreground, false);
+        chrome::row_text(ui, text_rect, text, if depth == 0 { chrome::text_size(ui, -1.0) } else { chrome::text_size(ui, -0.5) }, foreground, false);
     }
     if let Some(count) = count {
         chrome::row_text(ui, egui::Rect::from_min_max(egui::pos2(end, rect.top()), egui::pos2(right - action_width, rect.bottom())),
-            &count.to_string(), 11.0, muted, true);
+            &count.to_string(), chrome::text_size(ui, -2.0), muted, true);
     }
     row
 }
@@ -767,13 +767,14 @@ fn edit_profile(
     card(ui, |ui| {
         card_header(ui, t("Session"), t("Identity and protocol"));
         field(ui, "Protocol", |ui| kind_tiles(ui, &mut profile.kind));
+        let label_size = chrome::text_size(ui, -2.0);
         ui.columns(2, |columns| {
-            columns[0].add(egui::Label::new(egui::RichText::new(t("Name")).size(11.0).weak()).selectable(false));
+            columns[0].add(egui::Label::new(egui::RichText::new(t("Name")).size(label_size).weak()).selectable(false));
             columns[0].add_space(5.0);
             columns[0].add(egui::TextEdit::singleline(&mut profile.name)
                 .hint_text(t("Automatic")).desired_width(f32::INFINITY));
             columns[0].add_space(4.0);
-            columns[1].add(egui::Label::new(egui::RichText::new(t("Color")).size(11.0).weak()).selectable(false));
+            columns[1].add(egui::Label::new(egui::RichText::new(t("Color")).size(label_size).weak()).selectable(false));
             columns[1].add_space(5.0);
             session_color_picker(&mut columns[1], profile);
             columns[1].add_space(4.0);
@@ -935,10 +936,10 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 fn card_header(ui: &mut egui::Ui, title: &str, meta: &str) {
     ui.horizontal(|ui| {
-        ui.add(egui::Label::new(egui::RichText::new(title).size(12.0).strong()).selectable(false));
+        ui.add(egui::Label::new(egui::RichText::new(title).size(chrome::text_size(ui, -1.0)).strong()).selectable(false));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !meta.is_empty() {
-                ui.add(egui::Label::new(egui::RichText::new(meta).size(10.0).weak()).selectable(false));
+                ui.add(egui::Label::new(egui::RichText::new(meta).size(chrome::text_size(ui, -3.0)).weak()).selectable(false));
             }
         });
     });
@@ -946,7 +947,7 @@ fn card_header(ui: &mut egui::Ui, title: &str, meta: &str) {
 }
 
 fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.add(egui::Label::new(egui::RichText::new(chrome::tr(ui.ctx(), label)).size(11.0).weak()).selectable(false));
+    ui.add(egui::Label::new(egui::RichText::new(chrome::tr(ui.ctx(), label)).size(chrome::text_size(ui, -2.0)).weak()).selectable(false));
     ui.add_space(5.0);
     add(ui);
     ui.add_space(4.0);
@@ -1038,7 +1039,7 @@ fn protocol_tabs(ui: &mut egui::Ui, profile: &mut SessionProfile) {
             let border = if selected { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.inactive.bg_stroke.color };
             ui.painter().rect(rect, 5.0, fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER,
-                chrome::tr(ui.ctx(), label), egui::FontId::proportional(11.0), ui.visuals().text_color());
+                chrome::tr(ui.ctx(), label), egui::FontId::proportional(chrome::text_size(ui, -2.0)), ui.visuals().text_color());
             if response.clicked() && !selected {
                 let old_default = default_port(profile.kind);
                 if profile.port == Some(old_default) {
@@ -1073,9 +1074,9 @@ fn kind_tiles(ui: &mut egui::Ui, kind: &mut SessionKind) {
                 else { ui.visuals().widgets.inactive.bg_stroke.color };
             ui.painter().rect(rect, 6.0, fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
             ui.painter().text(rect.center() - egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER,
-                chrome::tr(ui.ctx(), title), egui::FontId::proportional(11.0), ui.visuals().text_color());
+                chrome::tr(ui.ctx(), title), egui::FontId::proportional(chrome::text_size(ui, -2.0)), ui.visuals().text_color());
             ui.painter().text(rect.center() + egui::vec2(0.0, 10.0), egui::Align2::CENTER_CENTER,
-                chrome::tr(ui.ctx(), subtitle(category)), egui::FontId::proportional(9.0), ui.visuals().weak_text_color());
+                chrome::tr(ui.ctx(), subtitle(category)), egui::FontId::proportional(chrome::text_size(ui, -4.0)), ui.visuals().weak_text_color());
             if response.clicked() && !selected { *kind = category; }
         }
     });

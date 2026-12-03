@@ -21,6 +21,12 @@ pub(crate) fn tr<'a>(ctx: &egui::Context, text: &'a str) -> &'a str {
     translator(ctx)(text)
 }
 
+/// Interface text size taken from the Display settings font, offset by `delta` points.
+pub(crate) fn text_size(ui: &Ui, delta: f32) -> f32 {
+    let base = ui.style().text_styles.get(&egui::TextStyle::Body).map_or(13.0, |font| font.size);
+    (base + delta).max(8.0)
+}
+
 fn translate_chinese(text: &str) -> &str {
     match text {
         "0 repeats until stopped" => "输入 0 将重复发送，直到手动停止",
@@ -278,9 +284,9 @@ pub(crate) fn title(ui: &mut Ui, icon: Icon, label: &str, badge: Option<&str>) {
         _ => (0xff9f66, 0xc2410c),
     };
     let accent = color(if ui.visuals().dark_mode { dark } else { light });
-    let font = FontId::proportional(11.0);
+    let font = FontId::proportional(text_size(ui, -2.0));
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), accent);
-    let badge_font = FontId::proportional(10.0);
+    let badge_font = FontId::proportional(text_size(ui, -3.0));
     let badge = badge.map(|text| {
         ui.painter().layout_no_wrap(text.to_owned(), badge_font, ui.visuals().weak_text_color())
     });
@@ -352,7 +358,7 @@ pub(crate) fn primary(ui: &mut Ui, label: &str, enabled: bool) -> Response {
 /// A small bordered text button for the Sender's one-row quick bar.
 pub(crate) fn quick_button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Response {
     let accent = color(if ui.visuals().dark_mode { 0xff9f66 } else { 0xc2410c });
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(11.0), Color32::PLACEHOLDER);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(text_size(ui, -2.0)), Color32::PLACEHOLDER);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 14.0, 26.0),
         if enabled { Sense::click() } else { Sense::hover() });
     let visuals = ui.visuals();
@@ -386,7 +392,7 @@ pub(crate) fn quick_icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) ->
 
 /// A select-style toggle: filled pill with the current choice and a thin chevron.
 pub(crate) fn select_toggle(ui: &mut Ui, label: &str, max_width: f32) -> Response {
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(11.0), Color32::PLACEHOLDER);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(text_size(ui, -2.0)), Color32::PLACEHOLDER);
     let width = (galley.size().x + 38.0).clamp(96.0, max_width);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), Sense::click());
     let visuals = ui.visuals();

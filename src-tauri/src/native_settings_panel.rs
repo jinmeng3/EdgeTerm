@@ -84,9 +84,9 @@ fn setting_row(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui)) 
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(150.0, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
             ui.set_min_width(150.0);
-            ui.add(egui::Label::new(egui::RichText::new(label).strong().size(13.0)).selectable(false));
+            ui.add(egui::Label::new(egui::RichText::new(label).strong().size(crate::native_panel_style::text_size(ui, 0.0))).selectable(false));
             if !hint.is_empty() {
-                ui.add(egui::Label::new(egui::RichText::new(hint).size(11.0).weak()).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(hint).size(crate::native_panel_style::text_size(ui, -2.0)).weak()).wrap());
             }
         });
         ui.add_space(12.0);

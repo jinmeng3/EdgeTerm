@@ -379,7 +379,7 @@ impl NativeFilerPanel {
                 }
                 ui.add_space(1.0);
                 let width = (ui.available_width() - 8.0).max(1.0);
-                let font_size = ui.style().override_font_id.as_ref().map_or(12.0, |font| font.size);
+                let font_size = chrome::text_size(ui, 0.0);
                 let visuals = ui.visuals();
                 let field = ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.path_draft)
                     .font(egui::FontId::monospace(font_size - 1.0))
@@ -647,7 +647,7 @@ impl NativeFilerPanel {
             let color = if active { accent } else if response.hovered() { text } else { faint };
             let label = chrome::tr(ui.ctx(), label);
             let text = if active { format!("{label} {}", if self.descending { "↓" } else { "↑" }) } else { label.to_owned() };
-            chrome::row_text(ui, cell, &text, 10.0, color, key != FilerSort::Name);
+            chrome::row_text(ui, cell, &text, chrome::text_size(ui, -3.0), color, key != FilerSort::Name);
             if response.clicked() { self.set_sort(key); }
         }
     }
