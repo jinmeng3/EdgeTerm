@@ -1012,11 +1012,10 @@ mod serialx {
 /// The widget still owns input, glyph shaping, the grid, and the order of its layers.
 #[derive(Default)]
 pub(crate) struct SemanticColors {
+    text: String,
     view: Option<ViewKey>,
     rows: Vec<RowPaint>,
     matches: HashMap<u64, CachedLine>,
-    columns: Vec<MappedCell>,
-    text: String,
     backgrounds: MeshCache,
     glyphs: MeshCache,
     glyph_state: Option<GlyphState>,
@@ -1048,6 +1047,7 @@ struct CachedLine {
     rows: usize,
     active: bool,
     output: Line,
+    columns: Vec<MappedCell>,
 }
 
 #[derive(Default)]
@@ -1059,7 +1059,7 @@ struct RowPaint {
 #[derive(Clone, Copy)]
 struct MappedCell {
     byte: usize,
-    line: usize,
+    row: usize,
     col: usize,
     width: usize,
 }
@@ -1292,11 +1292,20 @@ impl SemanticColors {
                 last += 1;
             }
             let active = cursor.is_some_and(|cursor| (first..=last).contains(&cursor));
-            self.text.clear();
-            self.columns.clear();
-            let mut utf16_len = 0;
+            let generation = (first..=last)
+                .filter_map(|index| grid.row_by_buf(index))
+                .map(|row| row.generation())
+                .max().unwrap_or(0);
+            let absolute = retained + first as u64;
+            let row_count = last - first + 1;
+            let cached = self.matches.get(&absolute).is_some_and(|line| {
+                line.generation == generation && line.rows == row_count && line.active == active
+            });
             let mut too_long = last - first > MAX_LINE;
-            if !too_long {
+            if !cached && !too_long {
+                self.text.clear();
+                let mut columns = Vec::new();
+                let mut utf16_len = 0;
                 for index in first..=last {
                     let Some(row) = grid.row_by_buf(index) else { break; };
                     let len = if index < last { row.len() } else { row.trimmed_len() };
@@ -1307,8 +1316,8 @@ impl SemanticColors {
                         if utf16_len > MAX_LINE && cell.codepoint.is_whitespace() && !cell.has_extra() {
                             continue;
                         }
-                        self.columns.push(MappedCell {
-                            byte: self.text.len(), line: index, col,
+                        columns.push(MappedCell {
+                            byte: self.text.len(), row: index - first, col,
                             width: if cell.is_wide_lead() { 2 } else { 1 },
                         });
                         let previous = self.text.len();
@@ -1323,44 +1332,33 @@ impl SemanticColors {
                                 too_long = true;
                                 break;
                             }
-                            self.columns.pop();
+                            columns.pop();
                             self.text.truncate(previous);
                         }
                     }
                     if too_long { break; }
                 }
-            }
-            if !too_long {
-                let text = self.text.trim_end();
-                let text = if active {
-                    prompt(text, false)
-                        .and_then(|(_, found)| found.get(0).map(|m| &text[..m.end()]))
-                        .unwrap_or("")
-                } else { text };
-                if !text.is_empty() {
-                    // Grid writes stamp rows with an increasing generation. A logical
-                    // line can reuse its matches when none of its rows were changed.
-                    let generation = (first..=last)
-                        .filter_map(|index| grid.row_by_buf(index))
-                        .map(|row| row.generation())
-                        .max().unwrap_or(0);
-                    let absolute = retained + first as u64;
-                    let row_count = last - first + 1;
-                    let cached = self.matches.get(&absolute).is_some_and(|line| {
-                        line.generation == generation && line.rows == row_count && line.active == active
-                    });
-                    if !cached {
+                if !too_long {
+                    let text = self.text.trim_end();
+                    let text = if active {
+                        prompt(text, false)
+                            .and_then(|(_, found)| found.get(0).map(|m| &text[..m.end()]))
+                            .unwrap_or("")
+                    } else { text };
+                    if !text.is_empty() {
                         let output = if serial { serialx::line(text) } else {
                             standard_line(text, light, key.default_background, active)
                         };
                         self.matches.insert(absolute, CachedLine {
-                            generation,
-                            rows: row_count,
-                            active,
-                            output,
+                            generation, rows: row_count, active, output, columns,
                         });
+                    } else {
+                        self.matches.remove(&absolute);
                     }
-                    let line = &self.matches[&absolute].output;
+                }
+            }
+            if !too_long {
+                if let Some(line) = self.matches.get(&absolute) {
                     let eligible = |index, cols: Range<usize>| {
                         grid.row_by_buf(index).is_some_and(|row| {
                             row.cells().get(cols).is_some_and(|cells| cells.iter().all(|cell| {
@@ -1373,18 +1371,18 @@ impl SemanticColors {
                             }))
                         })
                     };
-                    if let Some(band) = line.band.filter(|_| !active && !key.alternate) {
+                    if let Some(band) = line.output.band.filter(|_| !active && !key.alternate) {
                         for index in first.max(top)..last.saturating_add(1).min(end) {
                             if eligible(index, 0..usize::from(key.columns)) {
                                 self.rows[index - top].band = Some(band);
                             }
                         }
                     }
-                    for span in &line.spans {
-                        let start = self.columns.partition_point(|cell| cell.byte <= span.bytes.start).saturating_sub(1);
-                        let stop = self.columns.partition_point(|cell| cell.byte < span.bytes.end);
-                        for run in self.columns[start..stop].chunk_by(|a, b| a.line == b.line) {
-                            let index = run[0].line;
+                    for span in &line.output.spans {
+                        let start = line.columns.partition_point(|cell| cell.byte <= span.bytes.start).saturating_sub(1);
+                        let stop = line.columns.partition_point(|cell| cell.byte < span.bytes.end);
+                        for run in line.columns[start..stop].chunk_by(|a, b| a.row == b.row) {
+                            let index = first + run[0].row;
                             if !(top..end).contains(&index) { continue; }
                             let last = run.last().unwrap();
                             let cols = run[0].col..(last.col + last.width).min(usize::from(key.columns));
@@ -1497,4 +1495,32 @@ fn paint_glyphs(
         }
     }
     styled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn erased_semantic_line_drops_its_cached_paint() {
+        let mut terminal = Terminal::new(80, 4, Default::default());
+        terminal.advance(b"ERROR failed\r\n");
+        let key = ViewKey {
+            theme: Theme::Dark,
+            damage: terminal.damage_epoch(),
+            top: 0,
+            cursor: 0,
+            rows: 4,
+            columns: 80,
+            alternate: false,
+            default_background: Color32::BLACK,
+        };
+        let mut colors = SemanticColors::default();
+        colors.update(&terminal, key);
+        assert!(colors.matches.values().any(|line| line.output.band.is_some()));
+
+        terminal.advance(b"\x1b[1A\r\x1b[2K");
+        colors.update(&terminal, ViewKey { damage: terminal.damage_epoch(), ..key });
+        assert!(colors.matches.values().all(|line| line.output.band.is_none()));
+    }
 }

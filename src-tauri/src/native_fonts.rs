@@ -64,9 +64,13 @@ impl SystemFonts {
         let collection = &mut self.collection;
         self.symbols.get_or_insert_with(|| {
             let mut sources = SourceCache::default();
-            let symbols_only = |name: &&String| name.starts_with("Symbols Nerd Font");
-            self.names.iter().filter(symbols_only)
-                .chain(self.names.iter().filter(|name| !symbols_only(name)))
+            let fallback_rank = |name: &str| match (name.starts_with("Symbols Nerd Font"), name.ends_with(" Mono")) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            };
+            (0..4).flat_map(|rank| self.names.iter().filter(move |name| fallback_rank(name) == rank))
                 .filter_map(|name| {
                     let family = collection.family_by_name(name)?;
                     let default_index = family.default_font_index();
