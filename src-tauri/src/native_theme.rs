@@ -19,7 +19,7 @@ pub(crate) struct Palette {
     pub(crate) strong_border: Color32,
     menu: Color32,
     menu_border: Color32,
-    danger: Color32,
+    pub(crate) danger: Color32,
     pub(crate) warning: Color32,
 }
 

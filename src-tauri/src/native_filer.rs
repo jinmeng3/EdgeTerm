@@ -556,8 +556,11 @@ impl NativeFilerPanel {
                                         action = Some(NativeFilerAction::Download(picked.iter().map(|entry| (*entry).clone()).collect()));
                                     }
                                     if remote { ui.separator(); }
-                                    for (label, names) in [(t("Copy Paths"), false), (t("Copy Names"), true)] {
-                                        if menu_action_icon(ui, label, true, Icon::Copy) {
+                                    for (label, names, icon) in [
+                                        (t("Copy Paths"), false, Icon::Copy),
+                                        (t("Copy Names"), true, Icon::Tag),
+                                    ] {
+                                        if menu_action_icon(ui, label, true, icon) {
                                             let text = picked.iter().map(|entry| if names { entry.name.as_str() } else { entry.path.as_str() }).collect::<Vec<_>>().join("\n");
                                             action = Some(NativeFilerAction::CopyText(text));
                                         }
@@ -584,7 +587,7 @@ impl NativeFilerPanel {
                                 if can_calculate_size && !entry.is_symlink && menu_action_icon(ui, t("Calculate Size"), !busy && !calculating_size, Icon::PieChart) { action = Some(NativeFilerAction::CalculateSize((*entry).clone())); }
                                 ui.separator();
                                 if menu_action_icon(ui, t("Copy Path"), true, Icon::Copy) { action = Some(NativeFilerAction::CopyText(entry.path.clone())); }
-                                if menu_action_icon(ui, t("Copy Name"), true, Icon::Copy) { action = Some(NativeFilerAction::CopyText(entry.name.clone())); }
+                                if menu_action_icon(ui, t("Copy Name"), true, Icon::Tag) { action = Some(NativeFilerAction::CopyText(entry.name.clone())); }
                                 ui.separator();
                                 if menu_action_icon(ui, t("Rename…"), writable, Icon::Edit) { name_dialog = Some(new_name_dialog(NameDialogKind::Rename, Some(entry))); }
                                 if menu_action_icon(ui, t("Delete…"), writable, Icon::Trash) { action = Some(NativeFilerAction::Remove { path: entry.path.clone() }); }

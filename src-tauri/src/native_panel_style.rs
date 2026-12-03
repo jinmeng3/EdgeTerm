@@ -379,6 +379,7 @@ pub(crate) fn primary(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     ui.add_enabled(enabled, egui::Button::new(label).fill(fill).min_size(egui::vec2(68.0, 28.0)))
 }
 
+    sized_button(ui, label, enabled, colors.danger_button_fill, colors.danger_button_text, colors.danger)
 /// A small bordered text button for the Sender's one-row quick bar.
 pub(crate) fn quick_button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Response {
     let accent = color(if ui.visuals().dark_mode { 0xff9f66 } else { 0xc2410c });

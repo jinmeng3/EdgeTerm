@@ -21,6 +21,7 @@ pub(super) struct FtpWorkspace {
     transfer: Option<Transfer>,
     confirmation: Option<(TransferPlan, String, bool)>,
     status: Option<std::result::Result<TransferName, String>>,
+    status: Option<std::result::Result<TransferName, String>>,
 }
 
 #[derive(Default)]
@@ -299,13 +300,15 @@ impl Browser {
                 self.edit = Some(Edit::Folder(String::new()));
             }
             if chrome::action(ui, Icon::Edit, label("Rename", "重命名"), writable && selected.is_some()).clicked() {
-                if let Some(entry) = selected.and_then(|index| self.entries().get(index)) {
-                    self.edit = Some(Edit::Rename(entry.path.clone(), entry.name.clone()));
+                if let Some((path, name)) = selected.and_then(|index| self.entries().get(index)
+                    .map(|entry| (entry.path.clone(), entry.name.clone()))) {
+                    self.edit = Some(Edit::Rename(path, name));
                 }
             }
             if chrome::action(ui, Icon::Trash, label("Delete", "删除"), writable && selected.is_some()).clicked() {
-                if let Some(entry) = selected.and_then(|index| self.entries().get(index)) {
-                    self.edit = Some(Edit::Delete(entry.path.clone(), entry.name.clone(), entry.is_dir));
+                if let Some((path, name, is_dir)) = selected.and_then(|index| self.entries().get(index)
+                    .map(|entry| (entry.path.clone(), entry.name.clone(), entry.is_dir))) {
+                    self.edit = Some(Edit::Delete(path, name, is_dir));
                 }
             }
         });

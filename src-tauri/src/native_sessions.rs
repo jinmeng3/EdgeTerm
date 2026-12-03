@@ -122,7 +122,7 @@ impl NativeSessionPanel {
                         matches += count;
                         let id = ui.make_persistent_id(("session-category", title));
                         let open = self.expanded.get(&id).copied().unwrap_or(true) || !query.is_empty();
-                        let response = tree_row(ui, id, 0, t(title), Some(open), None, Some(count), false, 0.0);
+                        let response = tree_row(ui, id, 0, t(title), Some(open), None, Some(matches), false, 0.0);
                         self.handle_toggle(ui, &response, open);
                         response.context_menu(|ui| {
                             if menu_item(ui, t("New group…"), Icon::NewFolder) { self.group_editor = Some(new_group(kind, None)); }
@@ -773,6 +773,7 @@ fn edit_profile(
         card_header(ui, t("Session"), t("Identity and protocol"));
         field(ui, "Protocol", |ui| kind_tiles(ui, &mut profile.kind));
         let label_size = chrome::text_size(ui, -2.0);
+        let text_color = ui.visuals().text_color();
         ui.columns(2, |columns| {
             columns[0].add(egui::Label::new(egui::RichText::new(t("Name")).size(label_size).weak()).selectable(false));
             columns[0].add_space(5.0);

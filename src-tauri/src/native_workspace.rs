@@ -13,11 +13,18 @@ const TAB_ACTION_WIDTH: f32 = 24.0;
 const TAB_OVERFLOW_FADE: f32 = 28.0;
 const TAB_EDGE_TOLERANCE: f32 = 1.0;
 
+fn tab_strip_overflows(total_width: f32, available: f32, reconnect: bool) -> bool {
+    let reconnect_extra = if reconnect { 1.0 } else { 0.0 };
+    total_width > (available - (2.0 + reconnect_extra) * TAB_ACTION_WIDTH).max(0.0)
+        + TAB_EDGE_TOLERANCE
+}
+
 #[derive(Clone, Copy, Default)]
 struct TabStripState {
     offset: f32,
     active_number: Option<usize>,
     overflowing: bool,
+    viewport_width: f32,
 }
 
 struct WorkspaceTab<'a> {
@@ -107,13 +114,10 @@ impl NativeApp {
                                         {
                                             action = Some(WorkspaceAction::ToggleConnection(id.clone()));
                                         }
-                                        let prompt = Rect::from_min_size(body.right_top() + Vec2::new(-132.0, 5.0), Vec2::new(126.0, 25.0));
-                                        let reconnect = body_ui.place(prompt, egui::Button::new(if use_zh { "重新连接" } else { "Reconnect" }));
-                                        if reconnect.clicked() { action = Some(WorkspaceAction::ToggleConnection(id)); }
                                     }
                                 }
                             } else {
-                                self.show_empty_pane(body_ui, pane, colors, &mut action);
+                                self.show_empty_pane(body_ui, pane, colors, use_zh, &mut action);
                             }
                             if body_ui.input(|input| input.pointer.any_pressed()
                                 && input.pointer.interact_pos().is_some_and(|pos| body.contains(pos)))
@@ -202,9 +206,16 @@ impl NativeApp {
         let state_id = ui.make_persistent_id("tab-strip-state");
         let mut state = ui.data(|data| data.get_temp::<TabStripState>(state_id)).unwrap_or_default();
         let available = area.width();
-        let overflow = total_width > (available - 2.0 * TAB_ACTION_WIDTH).max(0.0) + TAB_EDGE_TOLERANCE;
-        let action_count = if overflow { 5 } else { 2 };
-        let action_width = TAB_ACTION_WIDTH.min(available * 0.75 / action_count as f32);
+        let reconnect = active.and_then(|id| self.terminals.get(id))
+            .is_some_and(|session| session.connection == Connection::Closed);
+        let reconnect_extra = if reconnect { 1.0 } else { 0.0 };
+        let overflow = tab_strip_overflows(total_width, available, reconnect);
+        let menu_only = available < (2.0 + reconnect_extra) * 16.0
+            || overflow && available < (3.0 + reconnect_extra) * 16.0;
+        let compact_overflow = overflow && available < (5.0 + reconnect_extra) * 18.0;
+        let base_actions = if menu_only { 1 } else if compact_overflow { 3 } else if overflow { 5 } else { 2 };
+        let action_count = base_actions + usize::from(reconnect && !menu_only);
+        let action_width = TAB_ACTION_WIDTH.min(available / action_count.max(1) as f32);
         let toolbar = area.with_min_x(area.right() - action_width * action_count as f32);
         let tab_area = area.with_max_x(toolbar.left());
         let viewport_width = tab_area.width();
@@ -213,7 +224,9 @@ impl NativeApp {
         let shown = measured.iter().find(|tab| active == Some(tab.id));
         let active_number = shown.map(|tab| tab.session.tab_number);
         let mut offset = state.offset.clamp(0.0, max_offset);
-        if active_number != state.active_number || overflow != state.overflowing {
+        if active_number != state.active_number || overflow != state.overflowing
+            || (viewport_width + TAB_EDGE_TOLERANCE < state.viewport_width && overflow)
+        {
             if let Some(tab) = shown {
                 if tab.right - tab.left > viewport_width {
                     offset = tab.left.min(max_offset);
@@ -226,6 +239,7 @@ impl NativeApp {
         }
         state.active_number = active_number;
         state.overflowing = overflow;
+        state.viewport_width = viewport_width;
         let time = ui.input(|input| input.time);
         let motion = ui.style().animation_time > 0.0;
 
@@ -416,120 +430,154 @@ impl NativeApp {
             ui.spacing_mut().interact_size = Vec2::ZERO;
             let button = |index: usize| Rect::from_center_size(
                 Pos2::new(toolbar.left() + (index as f32 + 0.5) * action_width, toolbar.center().y),
-                Vec2::new((action_width - 2.0).max(0.0), toolbar.height().min(22.0)),
+                Vec2::new(action_width, toolbar.height().min(22.0)),
             );
-            let new = ui.place(button(action_count - 2), egui::Button::new("+").frame(false))
-                .on_hover_text(if use_zh { "新建会话" } else { "New Session" });
-            if new.clicked() {
-                *action = Some(WorkspaceAction::New(pane.to_owned()));
+            let primary_start = if compact_overflow && !menu_only { 1 } else if overflow { 3 } else { 0 };
+            if reconnect {
+                let reconnect_button = ui.place(button(action_count - 1), egui::Button::new("↻").frame(false))
+                    .on_hover_text(if use_zh { "重新连接" } else { "Reconnect" });
+                if reconnect_button.clicked() {
+                    if let Some(id) = active { *action = Some(WorkspaceAction::ToggleConnection(id.clone())); }
+                }
             }
-            let split = ui.place(button(action_count - 1), egui::Button::new("◫").frame(false))
+            let new_button = |ui: &mut egui::Ui, index: usize| ui.place(button(index), egui::Button::new("+").frame(false))
+                .on_hover_text(if use_zh { "新建会话" } else { "New Session" });
+            let split_button = |ui: &mut egui::Ui, index: usize| ui.place(button(index), egui::Button::new("◫").frame(false))
                 .on_hover_text(if use_zh { "拆分窗格" } else { "Split pane" });
-            egui::Popup::menu(&split).align(egui::RectAlign::BOTTOM_END)
-                .show(|ui| self.split_menu(ui, pane, active.map(String::as_str), use_zh, action));
-            if overflow {
-                for (index, can_scroll, arrow, label) in [
-                    (0, left, "‹", if use_zh { "向左滚动" } else { "Scroll Left" }),
-                    (1, right, "›", if use_zh { "向右滚动" } else { "Scroll Right" }),
-                ] {
-                    let rect = button(index);
-                    if ui.input(|input| (input.pointer.button_pressed(egui::PointerButton::Primary)
-                        || input.pointer.button_released(egui::PointerButton::Primary))
-                        && input.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))) {
-                        restore_focus = true;
+            if menu_only {
+                let menu = ui.place(button(0), egui::Button::new("⋯").frame(false))
+                    .on_hover_text(if use_zh { "会话操作" } else { "Session actions" });
+                egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                    if crate::native_titlebar::menu_action(ui, if use_zh { "新建会话" } else { "New Session" }, None, true).clicked() {
+                        *action = Some(WorkspaceAction::New(pane.to_owned())); ui.close();
                     }
-                    let response = ui.add_enabled_ui(can_scroll, |ui| {
-                        ui.place(rect, egui::Button::new(arrow).frame(false).sense(Sense::CLICK))
-                    }).inner.on_hover_text(label).on_disabled_hover_text(label);
-                    if response.clicked() {
-                        let target = if index == 0 {
-                            measured.iter().rfind(|tab| tab.left < state.offset - TAB_EDGE_TOLERANCE)
-                                .map(|tab| tab.left - padding)
-                        } else {
-                            let edge = state.offset + viewport_width;
-                            measured.iter().find(|tab| tab.right > edge + TAB_EDGE_TOLERANCE)
-                                .map(|tab| tab.right + padding - viewport_width)
-                        };
-                        if let Some(target) = target {
-                            state.offset = target.clamp(0.0, max_offset);
-                            ui.ctx().request_repaint();
+                    self.split_menu(ui, pane, active.map(String::as_str), use_zh, action);
+                    if reconnect && crate::native_titlebar::menu_action(ui, if use_zh { "重新连接" } else { "Reconnect" }, None, true).clicked() {
+                        if let Some(id) = active { *action = Some(WorkspaceAction::ToggleConnection(id.clone())); }
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(if use_zh { "向左滚动" } else { "Scroll Left" }).clicked() { state.offset = 0.0; ui.close(); }
+                    if ui.button(if use_zh { "向右滚动" } else { "Scroll Right" }).clicked() { state.offset = max_offset; ui.close(); }
+                    ui.separator();
+                    for tab in &measured {
+                        let label = format!("{}. {}", tab.session.tab_number, tab_title(tab.session));
+                        if ui.radio(active == Some(tab.id), label).clicked() {
+                            state.active_number = None; *action = Some(WorkspaceAction::Activate(tab.id.clone())); ui.close();
                         }
                     }
-                }
-                let list = ui.place(button(2), egui::Button::new("⌄").frame(false))
-                    .on_hover_text(if use_zh { "所有会话" } else { "All sessions" });
-                egui::Popup::menu(&list).align(egui::RectAlign::BOTTOM_END).show(|ui| {
-                    let screen = ui.ctx().content_rect();
-                    ui.set_width((screen.width() - 24.0).clamp(1.0, 320.0));
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    egui::ScrollArea::vertical().max_height(screen.height() * 0.6)
-                        .auto_shrink([false, true]).show(ui, |ui| {
+                });
+            } else {
+                let new = new_button(ui, primary_start);
+                if new.clicked() { *action = Some(WorkspaceAction::New(pane.to_owned())); }
+                let split = split_button(ui, primary_start + 1);
+                egui::Popup::menu(&split).align(egui::RectAlign::BOTTOM_END)
+                    .show(|ui| self.split_menu(ui, pane, active.map(String::as_str), use_zh, action));
+                if compact_overflow {
+                    let list = ui.place(button(0), egui::Button::new("⌄").frame(false))
+                        .on_hover_text(if use_zh { "会话列表与滚动" } else { "Sessions and scrolling" });
+                    egui::Popup::menu(&list).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                        if ui.button(if use_zh { "向左滚动" } else { "Scroll Left" }).clicked() { state.offset = 0.0; ui.close(); }
+                        if ui.button(if use_zh { "向右滚动" } else { "Scroll Right" }).clicked() { state.offset = max_offset; ui.close(); }
+                        ui.separator();
+                        for tab in &measured {
+                            let label = format!("{}. {}", tab.session.tab_number, tab_title(tab.session));
+                            if ui.radio(active == Some(tab.id), label).clicked() {
+                                state.active_number = None; *action = Some(WorkspaceAction::Activate(tab.id.clone())); ui.close();
+                            }
+                        }
+                    });
+                } else if overflow {
+                    for (index, can_scroll, arrow, label) in [
+                        (0, left, "‹", if use_zh { "向左滚动" } else { "Scroll Left" }),
+                        (1, right, "›", if use_zh { "向右滚动" } else { "Scroll Right" }),
+                    ] {
+                        let rect = button(index);
+                        if ui.input(|input| (input.pointer.button_pressed(egui::PointerButton::Primary)
+                            || input.pointer.button_released(egui::PointerButton::Primary))
+                            && input.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))) { restore_focus = true; }
+                        let response = ui.add_enabled_ui(can_scroll, |ui| ui.place(rect,
+                            egui::Button::new(arrow).frame(false).sense(Sense::CLICK))).inner.on_hover_text(label).on_disabled_hover_text(label);
+                        if response.clicked() {
+                            let target = if index == 0 { measured.iter().rfind(|tab| tab.left < state.offset - TAB_EDGE_TOLERANCE).map(|tab| tab.left - padding) }
+                                else { let edge = state.offset + viewport_width; measured.iter().find(|tab| tab.right > edge + TAB_EDGE_TOLERANCE).map(|tab| tab.right + padding - viewport_width) };
+                            if let Some(target) = target { state.offset = target.clamp(0.0, max_offset); ui.ctx().request_repaint(); }
+                        }
+                    }
+                    let list = ui.place(button(2), egui::Button::new("⌄").frame(false))
+                        .on_hover_text(if use_zh { "所有会话" } else { "All sessions" });
+                    egui::Popup::menu(&list).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                        let screen = ui.ctx().content_rect();
+                        ui.set_width((screen.width() - 24.0).clamp(1.0, 320.0));
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        egui::ScrollArea::vertical().max_height(screen.height() * 0.6).auto_shrink([false, true]).show(ui, |ui| {
                             for tab in &measured {
-                                let mut label = format!("{}. {}", tab.session.tab_number, tab_title(tab.session));
-                                if let Some((kind, running)) = tab.session.activity_status() {
-                                    label.push_str(" · ");
-                                    label.push_str(activity_label(kind, running, use_zh));
-                                }
+                                let label = format!("{}. {}", tab.session.tab_number, tab_title(tab.session));
                                 if ui.radio(active == Some(tab.id), label.as_str()).on_hover_text(label).clicked() {
-                                    state.active_number = None;
-                                    *action = Some(WorkspaceAction::Activate(tab.id.clone()));
-                                    ui.close();
+                                    state.active_number = None; *action = Some(WorkspaceAction::Activate(tab.id.clone())); ui.close();
                                 }
                             }
                         });
-                });
+                    });
+                }
             }
         });
         ui.data_mut(|data| data.insert_temp(state_id, state));
         restore_focus
     }
 
-    fn show_empty_pane(&self, ui: &mut egui::Ui, pane: &str, colors: &Palette,
+    fn show_empty_pane(&self, ui: &mut egui::Ui, pane: &str, colors: &Palette, use_zh: bool,
                        action: &mut Option<WorkspaceAction>) {
-        ui.add_space(((ui.available_height() - 196.0) * 0.5).max(0.0));
+        let height = ui.available_height();
+        let spacious = height >= 120.0 && ui.available_width() >= 250.0;
+        let branding = height >= 210.0 && ui.available_width() >= 340.0;
+        ui.add_space(((height - if branding { 196.0 } else { 48.0 }) * 0.5).max(0.0));
         ui.vertical_centered(|ui| {
-            if let Some(icon) = &self.app_icon {
-                ui.image((icon.id(), Vec2::splat(64.0)));
+            if branding {
+                if let Some(icon) = &self.app_icon { ui.image((icon.id(), Vec2::splat(64.0))); }
+                ui.add_space(14.0);
+                ui.label(egui::RichText::new("EdgeTerm").size(crate::native_panel_style::text_size(ui, 9.0)).color(colors.muted));
+                ui.add_space(14.0);
             }
-            ui.add_space(14.0);
-            ui.label(egui::RichText::new("EdgeTerm").size(crate::native_panel_style::text_size(ui, 9.0)).color(colors.muted));
-            ui.add_space(14.0);
-            let shortcut = crate::native_shortcuts::binding_label(
-                &self.preferences.shortcuts, crate::native_shortcuts::NativeShortcutCommand::NewSession,
-            );
-            let body = egui::FontId::proportional(crate::native_panel_style::text_size(ui, -1.0));
-            let hint = |text| egui::RichText::new(text).font(body.clone()).color(colors.muted);
-            if shortcut.is_empty() {
-                ui.label(hint("Open a new session, or pick one from the Session panel."));
-            } else {
-                let lead = "Press";
-                let tail = "for a new session, or pick one from the Session panel.";
-                let text_width = ui.fonts_mut(|fonts| [lead, tail].iter().map(|text| {
-                    fonts.layout_no_wrap((*text).to_owned(), body.clone(), colors.muted).size().x
-                }).sum::<f32>());
-                let key = ui.painter().layout_no_wrap(shortcut.clone(), egui::FontId::monospace(crate::native_panel_style::text_size(ui, -2.0)), colors.muted);
-                let chip = key.size() + Vec2::new(10.0, 3.0);
-                let gap = 4.0;
-                let total = text_width + 2.0 * gap + chip.x;
-                if total > ui.available_width() {
-                    ui.label(egui::RichText::new(format!("{lead} {shortcut} {tail}")).font(body.clone()).color(colors.muted));
-                } else {
-                    ui.allocate_ui_with_layout(Vec2::new(total, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        ui.label(hint(lead));
-                        let (rect, _) = ui.allocate_exact_size(chip, egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 3.0, colors.hover);
-                        ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, colors.strong_border), egui::StrokeKind::Inside);
-                        ui.painter().galley(rect.center() - key.size() / 2.0, key, colors.muted);
-                        ui.label(hint(tail));
-                    });
-                }
-            }
-            ui.add_space(14.0);
-            if ui.add(egui::Button::new(egui::RichText::new("New Session")
-                .color(Color32::WHITE)).fill(colors.accent).min_size(Vec2::new(110.0, 30.0))).clicked()
-            {
+            let label = if use_zh { "新建会话" } else { "New Session" };
+            if ui.add(egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+                .fill(colors.accent).min_size(Vec2::new(110.0, 30.0))).clicked() {
                 *action = Some(WorkspaceAction::New(pane.to_owned()));
+            }
+            if spacious {
+                ui.add_space(12.0);
+                let shortcut = crate::native_shortcuts::binding_label(
+                    &self.preferences.shortcuts, crate::native_shortcuts::NativeShortcutCommand::NewSession,
+                );
+                let body = egui::FontId::proportional(crate::native_panel_style::text_size(ui, -1.0));
+                let hint = |text| egui::RichText::new(text).font(body.clone()).color(colors.muted);
+                if shortcut.is_empty() {
+                    ui.label(hint(if use_zh { "也可从会话面板选择会话。" } else { "Or pick a session from the Session panel." }));
+                } else {
+                    let lead = if use_zh { "按下" } else { "Press" };
+                    let tail = if use_zh { "以新建会话，也可从会话面板选择。" } else { "for a new session, or pick one from the Session panel." };
+                    let text_width = ui.fonts_mut(|fonts| [lead, tail].iter().map(|text| {
+                        fonts.layout_no_wrap((*text).to_owned(), body.clone(), colors.muted).size().x
+                    }).sum::<f32>());
+                    let key = ui.painter().layout_no_wrap(shortcut.clone(), egui::FontId::monospace(
+                        crate::native_panel_style::text_size(ui, -2.0)), colors.muted);
+                    let chip = key.size() + Vec2::new(10.0, 3.0);
+                    let gap = 4.0;
+                    let total = text_width + 2.0 * gap + chip.x;
+                    if total > ui.available_width() {
+                        ui.label(hint(&format!("{lead} {shortcut} {tail}")));
+                    } else {
+                        ui.allocate_ui_with_layout(Vec2::new(total, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.label(hint(lead));
+                            let (rect, _) = ui.allocate_exact_size(chip, egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 3.0, colors.hover);
+                            ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, colors.strong_border), egui::StrokeKind::Inside);
+                            ui.painter().galley(rect.center() - key.size() / 2.0, key, colors.muted);
+                            ui.label(hint(tail));
+                        });
+                    }
+                }
             }
         });
     }
@@ -696,5 +744,16 @@ fn drop_zone(rect: Rect, position: Pos2) -> (Option<Side>, Rect) {
         (Some(Side::Down), rect.with_min_y(rect.center().y))
     } else {
         (None, rect)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tab_strip_overflows;
+
+    #[test]
+    fn reconnect_space_triggers_overflow_detection() {
+        assert!(!tab_strip_overflows(148.0, 200.0, false));
+        assert!(tab_strip_overflows(148.0, 200.0, true));
     }
 }
