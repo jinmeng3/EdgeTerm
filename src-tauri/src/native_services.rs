@@ -1,6 +1,6 @@
 use crate::error::{AppError, Result};
 use crate::model::{
-    AppData, DataSummary, OpenSessionOutcome, SessionKind, SessionProfile, APP_DATA_EXTENSION,
+    AppData, AuthKind, DataSummary, OpenSessionOutcome, SessionKind, SessionProfile, APP_DATA_EXTENSION,
 };
 use crate::remote_edit::RemoteEdits;
 use crate::session::auth::{AuthPrompter, AuthPrompts};
@@ -192,6 +192,84 @@ pub fn read_app_data(path: &str) -> Result<AppData> {
 
 pub fn import_app_data(state: &AppState, data: AppData) -> Result<DataSummary> {
     state.store.import_data(data)
+}
+
+#[derive(Default)]
+pub struct ImportCategoryPreview {
+    pub additions: Vec<String>,
+    pub replacements: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct AppImportPreview {
+    pub profiles: ImportCategoryPreview,
+    pub groups: ImportCategoryPreview,
+    pub sender_commands: ImportCategoryPreview,
+    pub credential_target_changes: Vec<String>,
+}
+
+pub fn preview_app_data_import(state: &AppState, data: &AppData) -> AppImportPreview {
+    let current = state.store.snapshot();
+    let mut preview = AppImportPreview::default();
+    let mut profile_ids: std::collections::HashSet<String> = current.profiles.iter().map(|profile| profile.id.clone()).collect();
+    for incoming in &data.profiles {
+        if !incoming.id.is_empty() && profile_ids.contains(&incoming.id) {
+            preview.profiles.replacements.push(incoming.name.clone());
+            if let Some(existing) = current.profiles.iter().find(|profile| profile.id == incoming.id) {
+                let existing_auth = existing.auth.unwrap_or_default();
+                let incoming_auth = incoming.auth.unwrap_or_default();
+                let public_key_changed = existing_auth == AuthKind::PublicKey
+                    && incoming_auth == AuthKind::PublicKey
+                    && existing.private_key_path != incoming.private_key_path;
+                if existing.kind != incoming.kind
+                    || existing.host != incoming.host
+                    || existing.port != incoming.port
+                    || existing.username != incoming.username
+                    || existing_auth != incoming_auth
+                    || public_key_changed
+                {
+                    preview.credential_target_changes.push(incoming.name.clone());
+                }
+            }
+        } else {
+            preview.profiles.additions.push(incoming.name.clone());
+            if !incoming.id.is_empty() { profile_ids.insert(incoming.id.clone()); }
+        }
+    }
+
+    let mut group_kinds: std::collections::HashMap<String, SessionKind> = current.groups.iter()
+        .map(|group| (group.id.clone(), group.kind)).collect();
+    for incoming in &data.groups {
+        if incoming.name.trim().is_empty() { preview.groups.skipped.push(incoming.name.clone()); continue; }
+        if !incoming.id.is_empty() {
+            if let Some(existing_kind) = group_kinds.get(&incoming.id) {
+                if crate::store::same_group_category(*existing_kind, incoming.kind) {
+                    preview.groups.replacements.push(incoming.name.clone());
+                } else {
+                    preview.groups.skipped.push(incoming.name.clone());
+                }
+                continue;
+            }
+        }
+        preview.groups.additions.push(incoming.name.clone());
+        if !incoming.id.is_empty() { group_kinds.insert(incoming.id.clone(), incoming.kind); }
+    }
+
+    let mut command_ids: std::collections::HashSet<String> = current.sender_commands.iter().map(|command| command.id.clone()).collect();
+    let mut command_count = current.sender_commands.len();
+    for incoming in &data.sender_commands {
+        if !incoming.id.is_empty() && command_ids.contains(&incoming.id) {
+            preview.sender_commands.replacements.push(incoming.name.clone());
+        } else if command_count < crate::store::MAX_SAVED_COMMANDS {
+            preview.sender_commands.additions.push(incoming.name.clone());
+            command_count += 1;
+            if !incoming.id.is_empty() { command_ids.insert(incoming.id.clone()); }
+        } else {
+            preview.sender_commands.skipped.push(incoming.name.clone());
+        }
+    }
+    preview
 }
 
 fn require_data_file_path(path: &str) -> Result<()> {

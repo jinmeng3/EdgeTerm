@@ -11,7 +11,7 @@ use crate::model::{
 use crate::native_file_io::{
     zmodem_create_file, zmodem_file_info, zmodem_finish_file, zmodem_read_chunk, zmodem_write_chunk,
 };
-use crate::native_services::read_app_data;
+use crate::native_services::{preview_app_data_import, read_app_data, AppState};
 use crate::session::{join_remote, sort_entries, TransferProgress};
 use crate::ssh_config::{self, SshConfigEntry};
 use crate::store::{
@@ -836,6 +836,64 @@ fn store_snapshot_never_carries_credentials() {
         store.get(&ssh.id).expect("get").and_then(|p| p.password),
         Some("hunter2".into())
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn app_data_import_warns_for_username_and_key_changes() {
+    let dir = temp_dir("import-preview");
+    let store = Store::load_from(dir.join("sessions.json"));
+    let mut saved_password = profile(SessionKind::Ssh);
+    saved_password.name = "Password account".into();
+    saved_password.host = Some("password.example.test".into());
+    saved_password.port = Some(22);
+    saved_password.username = Some("old-user".into());
+    saved_password.auth = Some(AuthKind::Password);
+    saved_password.password = Some("local-secret".into());
+    let saved_password = store.save(saved_password).expect("save password profile");
+    let mut saved_key = profile(SessionKind::Ssh);
+    saved_key.name = "Key account".into();
+    saved_key.host = Some("key.example.test".into());
+    saved_key.port = Some(22);
+    saved_key.username = Some("key-user".into());
+    saved_key.auth = Some(AuthKind::PublicKey);
+    saved_key.private_key_path = Some("old-key".into());
+    let saved_key = store.save(saved_key).expect("save key profile");
+    let state = AppState {
+        sessions: Default::default(),
+        store,
+        remote_edits: Default::default(),
+        auth_prompts: Default::default(),
+    };
+    let preview = |profiles: Vec<SessionProfile>| {
+        preview_app_data_import(&state, &AppData {
+            app: APP_DATA_APP.into(),
+            format: APP_DATA_FORMAT,
+            exported_at: None,
+            settings: None,
+            profiles,
+            groups: vec![],
+            sender_commands: vec![],
+        })
+    };
+
+    let mut renamed_password = saved_password.clone();
+    renamed_password.name = "Renamed password".into();
+    let mut renamed_key = saved_key.clone();
+    renamed_key.name = "Renamed key".into();
+    assert!(preview(vec![renamed_password.clone(), renamed_key.clone()])
+        .credential_target_changes.is_empty());
+
+    renamed_password.username = Some("new-user".into());
+    renamed_password.password = None;
+    assert_eq!(preview(vec![renamed_password, renamed_key.clone()]).credential_target_changes,
+        vec!["Renamed password".to_owned()]);
+
+    renamed_key.private_key_path = Some("new-key".into());
+    renamed_key.passphrase = None;
+    assert_eq!(preview(vec![saved_password, renamed_key]).credential_target_changes,
+        vec!["Renamed key".to_owned()]);
 
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -294,6 +294,9 @@ pub struct NativeApp {
         Option<String>,
     )>,
     import_settings: bool,
+    import_credential_ack: bool,
+    app_import_cancel_focus: bool,
+    ssh_import_cancel_focus: bool,
     remote_drag_tx: Sender<crate::native_drag::RemoteDragEvent>,
     remote_drag_rx: Receiver<crate::native_drag::RemoteDragEvent>,
     remote_drag_done_tx: Sender<RemoteDragResult>,
@@ -426,6 +429,9 @@ impl NativeApp {
             upload_dialog: None,
             pending_app_import: None,
             import_settings: false,
+            import_credential_ack: false,
+            app_import_cancel_focus: false,
+            ssh_import_cancel_focus: false,
             remote_drag_tx,
             remote_drag_rx,
             remote_drag_done_tx,
@@ -829,6 +835,8 @@ impl NativeApp {
             Ok(data) => {
                 self.pending_app_import = Some(data);
                 self.import_settings = false;
+                self.import_credential_ack = false;
+                self.app_import_cancel_focus = true;
             }
             Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not read data file: {error}") }),
         }
@@ -851,6 +859,7 @@ impl NativeApp {
             Ok(preview) => {
                 let selected = vec![true; preview.entries.len()];
                 self.pending_ssh_import = Some((preview, selected, true, true, None));
+                self.ssh_import_cancel_focus = true;
             }
             Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not read SSH config: {error}") }),
         }
@@ -2616,6 +2625,19 @@ impl eframe::App for NativeApp {
                         if ui.button(tr("Cancel", "取消")).clicked() { ssh_decision = Some(false); }
                     });
                 });
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let new_count = preview.entries.iter().zip(selected.iter()).filter(|(entry, checked)| entry.existing_id.is_none() && **checked).count();
+                    let update_count = preview.entries.iter().zip(selected.iter()).filter(|(entry, checked)| entry.existing_id.is_some() && **checked).count();
+                    let selected_total = (if *include_new { new_count } else { 0 }) + (if *include_existing { update_count } else { 0 });
+                    let import = crate::native_panel_style::primary(ui, tr("Import selected", "导入选中项"), selected_total > 0);
+                    if import.clicked() { ssh_decision = Some(true); }
+                    let cancel = ui.button(tr("Cancel", "取消"));
+                    if std::mem::take(&mut self.ssh_import_cancel_focus) { cancel.request_focus(); }
+                    if cancel.clicked() { ssh_decision = Some(false); }
+                });
+            });
+            if modal.should_close() || (modal.is_top_modal && prompt_escape) { ssh_decision = Some(false); }
         }
         match ssh_decision {
             Some(true) => self.apply_ssh_config_import(),
@@ -2623,39 +2645,59 @@ impl eframe::App for NativeApp {
             None => {}
         }
         if let Some(data) = &self.pending_app_import {
-            let mut confirm = false;
-            let mut cancel = false;
-            egui::Window::new(tr("Import EdgeTerm data", "导入 EdgeTerm 数据"))
-                .collapsible(false)
-                .resizable(false)
-                .show(&ctx, |ui| {
-                    ui.label(format!("{}: {}", tr("Profiles", "会话配置"), data.profiles.len()));
-                    ui.label(format!("{}: {}", tr("Groups", "分组"), data.groups.len()));
-                    ui.label(format!("{}: {}", tr("Sender commands", "发送器命令"), data.sender_commands.len()));
-                    ui.label(tr("Credentials in the data file are removed before import.", "导入前会移除数据文件中的凭据。"));
+            let preview = native_services::preview_app_data_import(&self.state, data);
+            let modal = egui::Modal::new(egui::Id::unique("native-app-import")).show(&ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 40.0).clamp(360.0, 620.0));
+                ui.set_max_height(ctx.content_rect().height() * 0.86);
+                ui.heading(tr("Import EdgeTerm data", "导入 EdgeTerm 数据"));
+                ui.separator();
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() * 0.86 - 150.0).max(100.0)).show(ui, |ui| {
+                    let category = |ui: &mut egui::Ui, title: &str, additions: &[String], replacements: &[String], skipped: &[String]| {
+                        egui::CollapsingHeader::new(format!("{title} · {} {} · {} {} · {} {}", additions.len(), tr("additions", "新增"), replacements.len(), tr("replacements", "替换"), skipped.len(), tr("skipped", "跳过")))
+                            .default_open(true).show(ui, |ui| {
+                                if additions.is_empty() && replacements.is_empty() && skipped.is_empty() { ui.label(tr("No items", "没有条目")); }
+                                for name in additions { ui.label(format!("{}  {name}", tr("Add", "新增"))); }
+                                for name in replacements { ui.label(format!("{}  {name}", tr("Replace same ID", "替换相同 ID"))); }
+                                for name in skipped { ui.label(format!("{}  {}", tr("Skipped by import rules", "根据导入规则跳过"), if name.is_empty() { tr("(unnamed)", "（无名称）") } else { name })); }
+                            });
+                    };
+                    category(ui, tr("Profiles", "会话配置"), &preview.profiles.additions, &preview.profiles.replacements, &preview.profiles.skipped);
+                    category(ui, tr("Groups", "分组"), &preview.groups.additions, &preview.groups.replacements, &preview.groups.skipped);
+                    category(ui, tr("Sender commands", "发送器命令"), &preview.sender_commands.additions, &preview.sender_commands.replacements, &preview.sender_commands.skipped);
+                    ui.label(tr("Items present only on this device remain unchanged.", "仅存在于此设备的条目会保留。"));
+                    ui.label(tr("Credentials from the file are not imported; credentials already saved on this device remain local.", "不会导入文件中的凭据；此设备上已保存的凭据仍保留在本机。"));
+                    if !preview.credential_target_changes.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new(tr("Credential impact requires separate confirmation", "凭据影响需要单独确认")).strong());
+                        ui.label(tr("For same-ID profiles whose connection type, host, port, username, private key file, or authentication method changes, saved credentials remain local and are still looked up by session ID. They may therefore be reused for the changed target or authentication method.",
+                            "对于连接类型、主机、端口、用户名、私钥文件路径或身份验证方式发生变化的相同 ID 配置，已保存的凭据仍保留在本机，并继续按会话 ID 查找。因此这些凭据可能会用于更改后的目标或身份验证方式。"));
+                        for name in &preview.credential_target_changes { ui.label(format!("• {name}")); }
+                        ui.checkbox(&mut self.import_credential_ack, tr("I understand and want to continue", "我已了解并希望继续"));
+                    }
                     if data.settings.is_some() {
-                        ui.checkbox(&mut self.import_settings, tr(
-                            "Import settings, including clipboard security preferences",
-                            "导入设置（包括剪贴板安全选项）",
-                        ));
+                        ui.checkbox(&mut self.import_settings, tr("Import settings, including clipboard security preferences", "导入设置（包括剪贴板安全选项）"));
                     } else {
                         ui.label(tr("The file contains no application settings.", "文件中没有应用设置。"));
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button(tr("Import", "导入")).clicked() {
-                            confirm = true;
-                        }
-                        if ui.button(tr("Cancel", "取消")).clicked() {
-                            cancel = true;
-                        }
-                    });
                 });
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_import = preview.credential_target_changes.is_empty() || self.import_credential_ack;
+                    let import = ui.add_enabled_ui(can_import, |ui| crate::native_panel_style::primary(ui, tr("Import", "导入"), true)).inner;
+                    let cancel = ui.button(tr("Cancel", "取消"));
+                    if std::mem::take(&mut self.app_import_cancel_focus) { cancel.request_focus(); }
+                    (import.clicked(), cancel.clicked())
+                })
+            });
+            let (confirm, cancel) = modal.inner.inner;
             if confirm {
                 let import_settings = self.import_settings;
                 self.apply_app_data_import(&ctx, import_settings);
-            } else if cancel {
+                self.import_credential_ack = false;
+            } else if cancel || modal.should_close() || (modal.is_top_modal && prompt_escape) {
                 self.pending_app_import = None;
                 self.import_settings = false;
+                self.import_credential_ack = false;
             }
         }
         if let Some(notice) = &self.notice {
