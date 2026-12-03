@@ -18,7 +18,7 @@ use crate::model::{
 #[cfg(test)]
 use crate::model::Theme;
 
-const MAX_SAVED_COMMANDS: usize = 1000;
+pub(crate) const MAX_SAVED_COMMANDS: usize = 1000;
 const MAX_COMMAND_HISTORY: usize = 5000;
 const MAX_HISTORY_COMMAND_LEN: usize = 500;
 
@@ -1119,7 +1119,7 @@ fn group_category(kind: SessionKind) -> SessionKind {
     }
 }
 
-fn same_group_category(a: SessionKind, b: SessionKind) -> bool {
+pub(crate) fn same_group_category(a: SessionKind, b: SessionKind) -> bool {
     group_category(a) == group_category(b)
 }
 
