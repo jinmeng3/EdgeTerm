@@ -24,6 +24,9 @@ impl Completion {
         let command = prompt.as_ref().map(|(_, line, start)| &line[*start..]);
         self.sync(store, session, prompt.as_ref(), enabled);
 
+        if let Some(error) = store.poll_command_history_error() {
+            eprintln!("Could not record terminal command: {error}");
+        }
         let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
         let mut payload = None;
         let mut edited = false;

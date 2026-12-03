@@ -1057,6 +1057,7 @@ fn store_merges_and_persists_command_history() {
         .record_command("make test  ", "shell:/bin/zsh")
         .unwrap();
     store.record_command("   ", "shell:/bin/zsh").unwrap();
+    store.flush_command_history().unwrap();
 
     let entries = store.list_command_history();
     assert_eq!(
@@ -1080,6 +1081,7 @@ fn store_merges_and_persists_command_history() {
 
     reloaded.record_command("ls -la", "shell:/bin/zsh").unwrap();
     reloaded.delete_command_history("ls -la").unwrap();
+    reloaded.flush_command_history().unwrap();
     let remaining = Store::load_from(path).list_command_history();
     assert_eq!(
         remaining

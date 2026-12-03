@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use ring::rand::SecureRandom;
 use ring::{aead, hkdf};
 use serde::{Deserialize, Serialize};
@@ -199,14 +200,113 @@ pub struct Store {
     credentials_path: PathBuf,
     groups_path: PathBuf,
     sender_commands_path: PathBuf,
-    command_history_path: PathBuf,
     profiles: Mutex<Vec<SessionProfile>>,
     credentials: Mutex<HashMap<String, StoredSecrets>>,
     vault_key: VaultKey,
     groups: Mutex<Vec<SessionGroup>>,
     sender_commands: Mutex<Vec<SavedCommand>>,
-    command_history: Mutex<Vec<CommandHistoryEntry>>,
+    command_history: Arc<Mutex<Vec<CommandHistoryEntry>>>,
+    history_writer: HistoryWriter,
 }
+
+struct HistoryWriteState {
+    requested: u64,
+    completed: u64,
+    shutting_down: bool,
+    last_result: Option<(u64, Result<()>)>,
+    pending_error: Option<AppError>,
+}
+
+struct HistoryWriter {
+    state: Arc<(Mutex<HistoryWriteState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl HistoryWriter {
+    fn new(path: PathBuf, entries: Arc<Mutex<Vec<CommandHistoryEntry>>>) -> Self {
+        let state = Arc::new((
+            Mutex::new(HistoryWriteState {
+                requested: 0,
+                completed: 0,
+                shutting_down: false,
+                last_result: None,
+                pending_error: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let worker = thread::Builder::new()
+            .name("command-history-writer".into())
+            .spawn(move || loop {
+                let generation = {
+                    let (lock, changed) = &*worker_state;
+                    let mut state = lock.lock();
+                    while state.requested == state.completed && !state.shutting_down {
+                        changed.wait(&mut state);
+                    }
+                    if state.requested == state.completed && state.shutting_down {
+                        break;
+                    }
+                    state.requested
+                };
+
+                let snapshot = entries.lock().clone();
+                let result = persist_command_history_at(&path, &snapshot);
+                let (lock, changed) = &*worker_state;
+                let mut state = lock.lock();
+                state.completed = generation;
+                if let Err(error) = &result {
+                    state.pending_error = Some(error.clone());
+                }
+                state.last_result = Some((generation, result));
+                changed.notify_all();
+            })
+            .expect("spawn command history writer");
+        Self { state, worker: Some(worker) }
+    }
+
+    fn request(&self) -> u64 {
+        let (lock, changed) = &*self.state;
+        let mut state = lock.lock();
+        state.requested = state.requested.wrapping_add(1);
+        let generation = state.requested;
+        changed.notify_one();
+        generation
+    }
+
+    fn flush(&self, generation: u64) -> Result<()> {
+        let (lock, changed) = &*self.state;
+        let mut state = lock.lock();
+        while state.completed < generation {
+            changed.wait(&mut state);
+        }
+        state.last_result.as_ref()
+            .filter(|(completed, _)| *completed >= generation)
+            .map_or(Ok(()), |(_, result)| result.clone())
+    }
+
+    #[cfg(test)]
+    fn flush_latest(&self) -> Result<()> {
+        let generation = self.state.0.lock().requested;
+        self.flush(generation)
+    }
+
+    fn poll_error(&self) -> Option<AppError> {
+        self.state.0.lock().pending_error.take()
+    }
+}
+
+impl Drop for HistoryWriter {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let (lock, changed) = &*self.state;
+            lock.lock().shutting_down = true;
+            changed.notify_one();
+            let _ = worker.join();
+        }
+    }
+}
+
 
 impl Store {
     pub fn load() -> Self {
@@ -259,18 +359,20 @@ impl Store {
             profile.passphrase = None;
         }
 
+        let command_history = Arc::new(Mutex::new(command_history));
+        let history_writer = HistoryWriter::new(command_history_path, Arc::clone(&command_history));
         let store = Store {
             credentials_path: credentials_path_for(&path),
             groups_path,
             sender_commands_path,
-            command_history_path,
             path,
             profiles: Mutex::new(profiles),
             credentials: Mutex::new(credentials),
             vault_key,
             groups: Mutex::new(groups),
             sender_commands: Mutex::new(sender_commands),
-            command_history: Mutex::new(command_history),
+            command_history,
+            history_writer,
         };
         if imported_legacy_credentials || reseal {
             // Best effort migration. A later explicit save will surface any
@@ -648,36 +750,41 @@ impl Store {
                     last_used: unix_millis(),
                 });
                 if entries.len() > MAX_COMMAND_HISTORY {
-                    // Evict the least recently used entry, not the oldest
-                    // insertion: a daily-driver command can have an old entry.
                     if let Some(oldest) = entries.iter().enumerate()
                         .min_by_key(|(_, entry)| entry.last_used).map(|(index, _)| index)
-                    {
-                        entries.remove(oldest);
-                    }
+                    { entries.remove(oldest); }
                 }
             }
         }
-        self.persist_command_history(entries.as_slice())
+        self.history_writer.request();
+        Ok(())
+    }
+
+    pub fn poll_command_history_error(&self) -> Option<AppError> {
+        self.history_writer.poll_error()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_command_history(&self) -> Result<()> {
+        self.history_writer.flush_latest()
     }
 
     /// Forgets `command` on every host: suggestions are deduplicated by text,
     /// so leaving another host's copy would bring the row straight back.
     pub fn delete_command_history(&self, command: &str) -> Result<()> {
         let mut entries = self.command_history.lock();
-        let remaining: Vec<_> = entries.iter().filter(|entry| entry.command != command).collect();
-        if remaining.len() != entries.len() {
-            self.persist_command_history(&remaining)?;
-            entries.retain(|entry| entry.command != command);
+        let previous_len = entries.len();
+        entries.retain(|entry| entry.command != command);
+        if entries.len() != previous_len {
+            self.history_writer.request();
         }
         Ok(())
     }
 
     pub fn clear_command_history(&self) -> Result<()> {
-        let mut entries = self.command_history.lock();
-        self.persist_command_history(&[] as &[CommandHistoryEntry])?;
-        entries.clear();
-        Ok(())
+        self.command_history.lock().clear();
+        let generation = self.history_writer.request();
+        self.history_writer.flush(generation)
     }
 
     /// Everything the backend contributes to a data export: saved sessions,
@@ -842,24 +949,19 @@ impl Store {
         write_owner_only(&self.sender_commands_path, &commands)
     }
 
-    fn persist_command_history(&self, entries: &(impl Serialize + ?Sized)) -> Result<()> {
-        let parent = self
-            .command_history_path
-            .parent()
-            .ok_or_else(|| AppError::new("config directory has no parent"))?;
-        std::fs::create_dir_all(parent)?;
+}
 
-        // Compact JSON: unlike the other stores this file is rewritten on
-        // every executed command, so keep the write as small as possible.
-        let contents = serde_json::to_string(entries)?;
-        let temporary = self.command_history_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let result = write_owner_only(&temporary, &contents)
-            .and_then(|()| Ok(std::fs::rename(&temporary, &self.command_history_path)?));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result
-    }
+fn persist_command_history_at(path: &Path, entries: &(impl Serialize + ?Sized)) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| AppError::new("config directory has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    // Compact JSON: unlike the other stores this file is rewritten on every
+    // executed command, so keep the write as small as possible.
+    let contents = serde_json::to_string(entries)?;
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = write_owner_only(&temporary, &contents)
+        .and_then(|()| Ok(std::fs::rename(&temporary, path)?));
+    if result.is_err() { let _ = std::fs::remove_file(&temporary); }
+    result
 }
 
 /// `appearance.json` stores the main window's last size for the next launch.
