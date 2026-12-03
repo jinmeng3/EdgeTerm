@@ -237,7 +237,7 @@ impl NativeSessionPanel {
                     let mut group_id = profile.group_id.clone();
                     let groups = tree.groups.iter().filter(|g| same_group_category(g.kind, profile.kind)).count();
                     if groups == 0 {
-                        let label = format!("{} (no group)", t(kind_label(profile.kind)));
+                        let label = t("{section} (no group)").replace("{section}", t(kind_label(profile.kind)));
                         if crate::native_titlebar::menu_radio(ui, profile.group_id.is_none(), &label).clicked() {
                             let mut moved = profile.clone();
                             moved.group_id = None;
