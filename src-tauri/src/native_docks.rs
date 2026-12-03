@@ -141,13 +141,38 @@ impl NativeApp {
         for dock in [Dock::Bottom, Dock::Left, Dock::Right] {
             let tools = &mut docks[dock as usize];
             tools.retain(|tool| *tool.visible(self) && (*tool != Tool::Filer || show_filer));
-            if tools.is_empty() { continue; }
-            let can_compact = dock == Dock::Bottom && tools.as_slice() == [Tool::Sender];
-            let compact = can_compact && !self.sender_panel.is_expanded();
+        }
+        let compact_sender = docks[Dock::Bottom as usize].as_slice() == [Tool::Sender]
+            && !self.sender_panel.is_expanded();
+        let mut sizes = [0.0; 3];
+        for dock in Dock::ALL {
+            if docks[dock as usize].is_empty() { continue; }
             let bounds = if dock == Dock::Bottom { 80.0..=600.0 } else { 150.0..=720.0 };
-            let size = if compact { crate::native_panel_style::HEADER_HEIGHT } else {
+            sizes[dock as usize] = if dock == Dock::Bottom && compact_sender {
+                crate::native_panel_style::HEADER_HEIGHT
+            } else {
                 dock.size(&mut self.preferences.panel_docks).clamp(*bounds.start(), *bounds.end())
             };
+        }
+        const MIN_WORKSPACE_WIDTH: f32 = 240.0;
+        const MIN_WORKSPACE_HEIGHT: f32 = 160.0;
+        let side_total = sizes[Dock::Left as usize] + sizes[Dock::Right as usize];
+        let side_capacity = (body.width() - MIN_WORKSPACE_WIDTH).max(0.0);
+        if side_total > side_capacity && side_total > 0.0 {
+            let scale = side_capacity / side_total;
+            sizes[Dock::Left as usize] *= scale;
+            sizes[Dock::Right as usize] *= scale;
+        }
+        sizes[Dock::Bottom as usize] = sizes[Dock::Bottom as usize]
+            .min((body.height() - MIN_WORKSPACE_HEIGHT).max(0.0));
+        for dock in [Dock::Bottom, Dock::Left, Dock::Right] {
+            let tools = &mut docks[dock as usize];
+            if tools.is_empty() { continue; }
+            let compact = dock == Dock::Bottom && compact_sender;
+            let can_compact = dock == Dock::Bottom && tools.as_slice() == [Tool::Sender];
+            let size = sizes[dock as usize];
+            let bounds = if dock == Dock::Bottom { 80.0..=600.0 } else { 150.0..=720.0 };
+
             let panel = match dock {
                 Dock::Left => egui::Panel::left("tool-dock-left"),
                 Dock::Right => egui::Panel::right("tool-dock-right"),
@@ -176,7 +201,8 @@ impl NativeApp {
                         grip.context_menu(|ui| {
                             ui.set_min_width(208.0);
                             for destination in Dock::ALL {
-                                if crate::native_titlebar::menu_radio(ui, dock == destination, destination.label(use_zh)).clicked() {
+                                if crate::native_titlebar::menu_radio(ui, dock == destination, destination.label(use_zh))
+                                    .on_hover_text(destination.label(use_zh)).clicked() {
                                     if dock != destination { move_panel = Some((tool, destination, None)); }
                                 }
                             }
@@ -186,7 +212,8 @@ impl NativeApp {
                             }
                         });
                         match tool {
-                            Tool::Sessions => profile_action = self.profile_panel.show(ui, &self.profiles, &groups, &self.serial_ports),
+                            Tool::Sessions => profile_action = self.profile_panel.show(ui, &self.profiles, &groups,
+                                &self.state.store.list_sender_commands(), &self.serial_ports),
                             Tool::Filer => {
                                 filer_rect = Some(slot);
                                 let source = self.filer_target.as_ref().and_then(|id| self.terminals.get(id))

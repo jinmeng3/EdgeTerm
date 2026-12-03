@@ -341,8 +341,13 @@ impl NativeTerminal {
         let erase = self.erase_char();
         if active && self.interaction.focus.is_some_and(|id| ui.memory(|memory| memory.has_focus(id))) {
             if accepting_input && self.interaction.prompt.is_none() {
+                let terminal = self.runtime.terminal();
+                let cell = egui::vec2(
+                    body.width() / terminal.grid().cols() as f32,
+                    body.height() / terminal.grid().viewport_rows() as f32,
+                );
                 if let Some(text) = self.interaction.completion.interact(ui, store, &self.info,
-                    self.runtime.terminal(), preferences.suggestions_enabled, erase)
+                    terminal, body, body.intersect(ui.clip_rect()), cell, preferences.suggestions_enabled, erase)
                 {
                     let _ = egui_xterm::TerminalInput::write_bytes(self.runtime.input_mut(), text.as_bytes());
                 }
@@ -354,7 +359,7 @@ impl NativeTerminal {
         let response = ui.scope_builder(UiBuilder::new().id_salt("grid").max_rect(body), |ui| {
             ui.set_clip_rect(body);
             let rendered = self.interaction.semantic.show(ui, &mut self.runtime, &mut self.config, preferences.theme);
-            if active { self.interaction.search.show(ui, self.runtime.terminal_mut(), &rendered); }
+            if active { self.interaction.search.show(ui, self.runtime.terminal_mut(), &rendered, area); }
             rendered
         }).inner;
         let widget = &response.response;
@@ -384,28 +389,83 @@ impl NativeApp {
         let mut accept = false;
         let mut cancel = false;
         let mut always = false;
+        let paste_bracketed = matches!(prompt, TerminalPrompt::Paste(_)) && if session.tmux.is_active() {
+            session.tmux.active_runtime().is_some_and(|runtime| runtime.terminal().active_modes().bracketed_paste)
+        } else {
+            session.runtime.terminal().active_modes().bracketed_paste
+        };
+        let pane_target = session.tmux.is_active().then(|| session.tmux.sender_pane()).flatten();
         let modal = egui::Modal::new(Id::unique(("terminal-confirmation", id))).show(ctx, |ui| {
-            ui.set_width(400.0);
+            ui.set_width(440.0);
             match prompt {
                 TerminalPrompt::Paste(text) => {
                     ui.heading(if use_zh { "确认粘贴" } else { "Confirm Paste" });
-                    ui.label(if use_zh { "以下内容将发送到终端。" } else { "This text will be sent to the terminal." });
-                    egui::ScrollArea::both().max_height(180.0).show(ui, |ui| {
-                        ui.monospace(text);
+                    ui.label(if use_zh { "目标会话" } else { "Target session" });
+                    ui.weak(&session.info.name);
+                    if session.tmux.is_active() {
+                        ui.label(if use_zh { "目标 tmux 窗格" } else { "Target tmux pane" });
+                        ui.weak(pane_target.map_or_else(
+                            || if use_zh { "当前窗格不可用".to_owned() } else { "Active pane unavailable".to_owned() },
+                            |pane| format!("%{pane}"),
+                        ));
+                    }
+                    let line_count = paste_line_count(text);
+                    ui.label(if use_zh { format!("{line_count} 行") } else { format!("{line_count} lines") });
+                    ui.label(if paste_bracketed {
+                        if use_zh { "括号粘贴模式已启用；终端将收到带括号标记的多行粘贴内容。" }
+                        else { "Bracketed paste is active; the terminal will receive this as a bracketed multiline paste." }
+                    } else if use_zh {
+                        "普通粘贴模式会将换行转换为回车，可能提交或执行命令。"
+                    } else {
+                        "In ordinary paste mode, newlines become carriage returns and may submit or execute commands."
                     });
+                    egui::Frame::new()
+                        .fill(ui.visuals().extreme_bg_color)
+                        .stroke(egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::both().max_height(180.0).auto_shrink([false, false]).show(ui, |ui| {
+                                ui.monospace(text);
+                            });
+                        });
                 }
                 TerminalPrompt::ClipboardWrite(_) => {
                     ui.heading(if use_zh { "允许程序设置剪贴板？" } else { "Allow program to set clipboard?" });
-                    ui.label(&session.info.name);
-                    always = ui.button(if use_zh { "允许此会话" } else { "Allow for this session" }).clicked();
+                    ui.label(if use_zh { "目标会话" } else { "Target session" });
+                    ui.weak(&session.info.name);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new(if use_zh { "权限范围" } else { "Permission scope" }).strong());
+                    ui.horizontal(|ui| {
+                        ui.label(if use_zh { "仅一次：" } else { "Once:" });
+                        ui.weak(if use_zh { "只允许当前剪贴板写入。" } else { "Allows only this clipboard write." });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(if use_zh { "此会话：" } else { "This session:" });
+                        ui.weak(if use_zh {
+                            "断开并在此标签页重新连接后仍有效；新标签页或会话不会继承。"
+                        } else {
+                            "Persists across reconnects on this tab; new tabs and sessions do not inherit it."
+                        });
+                    });
                 }
             }
-            ui.horizontal(|ui| {
-                accept = ui.button(match prompt {
-                    TerminalPrompt::Paste(_) => if use_zh { "粘贴" } else { "Paste" },
-                    _ => if use_zh { "允许" } else { "Allow" },
-                }).clicked();
+            ui.add_space(8.0);
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 cancel = ui.button(if use_zh { "取消" } else { "Cancel" }).clicked();
+                match prompt {
+                    TerminalPrompt::Paste(_) => {
+                        accept = crate::native_panel_style::primary(ui,
+                            if use_zh { "粘贴" } else { "Paste" }, true).clicked();
+                    }
+                    TerminalPrompt::ClipboardWrite(_) => {
+                        always = crate::native_panel_style::secondary_button(ui,
+                            if use_zh { "允许此会话" } else { "Allow for this session" }, true).clicked();
+                        accept = crate::native_panel_style::primary(ui,
+                            if use_zh { "仅允许一次" } else { "Allow once" }, true).clicked();
+                    }
+                }
             });
         });
         if !(accept || always || cancel || modal.should_close()) { return; }
@@ -448,6 +508,22 @@ impl NativeApp {
         }
     }
 }
+fn paste_line_count(text: &str) -> usize {
+    let body = text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\r', '\n'])).unwrap_or(text);
+    if body.is_empty() { return 0; }
+    let mut lines = 1;
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            lines += 1;
+            if chars.peek() == Some(&'\n') { chars.next(); }
+        } else if ch == '\n' {
+            lines += 1;
+        }
+    }
+    lines
+}
+
 
 fn needs_paste_warning(text: &str) -> bool {
     let body = text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\r', '\n'])).unwrap_or(text);

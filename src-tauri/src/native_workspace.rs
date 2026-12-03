@@ -54,6 +54,23 @@ enum WorkspaceAction {
     Split { pane: String, session: Option<String>, side: Side },
     Move(TabDrag, String, Option<String>, Option<Side>),
 }
+fn show_session_picker(ui: &mut egui::Ui, screen: Rect, tabs: &[WorkspaceTab<'_>], active: Option<&str>,
+    state: &mut TabStripState, action: &mut Option<WorkspaceAction>, max_height: f32) {
+    ui.set_width((screen.width() - 24.0).clamp(1.0, 320.0));
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    egui::ScrollArea::vertical().id_salt("workspace-session-picker")
+        .max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+            for tab in tabs {
+                let label = format!("{}. {}", tab.session.tab_number, tab_title(tab.session));
+                if ui.radio(active == Some(tab.id.as_str()), label.as_str()).on_hover_text(&label).clicked() {
+                    state.active_number = None;
+                    *action = Some(WorkspaceAction::Activate(tab.id.clone()));
+                    ui.close();
+                }
+            }
+        });
+}
+
 
 impl NativeApp {
     pub(super) fn show_workspace(&mut self, ui: &mut egui::Ui, colors: &Palette, use_zh: bool) {
@@ -460,12 +477,9 @@ impl NativeApp {
                     if ui.button(if use_zh { "向左滚动" } else { "Scroll Left" }).clicked() { state.offset = 0.0; ui.close(); }
                     if ui.button(if use_zh { "向右滚动" } else { "Scroll Right" }).clicked() { state.offset = max_offset; ui.close(); }
                     ui.separator();
-                    for tab in &measured {
-                        let label = format!("{}. {}", tab.session.tab_number, tab_title(tab.session));
-                        if ui.radio(active == Some(tab.id), label).clicked() {
-                            state.active_number = None; *action = Some(WorkspaceAction::Activate(tab.id.clone())); ui.close();
-                        }
-                    }
+                    let screen = ui.ctx().content_rect();
+                    show_session_picker(ui, screen, &measured, active.map(String::as_str), &mut state, action,
+                        (screen.height() - 48.0).max(24.0).min(320.0));
                 });
             } else {
                 let new = new_button(ui, primary_start);
@@ -480,12 +494,9 @@ impl NativeApp {
                         if ui.button(if use_zh { "向左滚动" } else { "Scroll Left" }).clicked() { state.offset = 0.0; ui.close(); }
                         if ui.button(if use_zh { "向右滚动" } else { "Scroll Right" }).clicked() { state.offset = max_offset; ui.close(); }
                         ui.separator();
-                        for tab in &measured {
-                            let label = format!("{}. {}", tab.session.tab_number, tab_title(tab.session));
-                            if ui.radio(active == Some(tab.id), label).clicked() {
-                                state.active_number = None; *action = Some(WorkspaceAction::Activate(tab.id.clone())); ui.close();
-                            }
-                        }
+                        let screen = ui.ctx().content_rect();
+                        show_session_picker(ui, screen, &measured, active.map(String::as_str), &mut state, action,
+                            (screen.height() - 48.0).max(24.0).min(320.0));
                     });
                 } else if overflow {
                     for (index, can_scroll, arrow, label) in [
@@ -508,16 +519,8 @@ impl NativeApp {
                         .on_hover_text(if use_zh { "所有会话" } else { "All sessions" });
                     egui::Popup::menu(&list).align(egui::RectAlign::BOTTOM_END).show(|ui| {
                         let screen = ui.ctx().content_rect();
-                        ui.set_width((screen.width() - 24.0).clamp(1.0, 320.0));
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        egui::ScrollArea::vertical().max_height(screen.height() * 0.6).auto_shrink([false, true]).show(ui, |ui| {
-                            for tab in &measured {
-                                let label = format!("{}. {}", tab.session.tab_number, tab_title(tab.session));
-                                if ui.radio(active == Some(tab.id), label.as_str()).on_hover_text(label).clicked() {
-                                    state.active_number = None; *action = Some(WorkspaceAction::Activate(tab.id.clone())); ui.close();
-                                }
-                            }
-                        });
+                        show_session_picker(ui, screen, &measured, active.map(String::as_str), &mut state, action,
+                            screen.height() * 0.6);
                     });
                 }
             }

@@ -165,13 +165,13 @@ impl NativeSenderPanel {
                             ui.set_width(275.0);
                             ui.add(egui::TextEdit::singleline(&mut self.history_search).hint_text(t("Filter history"))
                                 .desired_width(f32::INFINITY));
-                            let query = self.history_search.trim().to_lowercase();
-                            egui::ScrollArea::vertical().id_salt("sender-history-list").max_height(180.0).show(ui, |ui| {
+                            let query = self.history_search.to_lowercase();
+                            egui::ScrollArea::vertical().id_salt("sender-history-list").max_height(bounded_popup_height(ui, 180.0)).show(ui, |ui| {
                                 for entry in history.iter().filter(|entry| query.is_empty() || entry.command.to_lowercase().contains(&query)) {
                                     let label = if entry.count > 1 { if chrome::is_chinese(ui.ctx()) { format!("{} · 使用 {} 次", first_line(&entry.command), entry.count) } else { format!("{} · {} uses", first_line(&entry.command), entry.count) } }
                                         else { first_line(&entry.command).to_owned() };
                                     if menu_action(ui, &label, None, true)
-                                        .on_hover_text(format!("{} · {}", entry.host, entry.last_used)).clicked() {
+                                        .on_hover_text(format!("{}\n{} · {}", entry.command, entry.host, entry.last_used)).clicked() {
                                         self.cancel_edit();
                                         self.draft.text.clone_from(&entry.command);
                                         self.focus_composer = true;
@@ -197,7 +197,7 @@ impl NativeSenderPanel {
                         let query = self.search.trim().to_lowercase();
                         let ids = target_ids(&self.targets, active, sessions);
                         let mut shown = 0usize;
-                        egui::ScrollArea::vertical().id_salt("sender-command-list").max_height(260.0)
+                        egui::ScrollArea::vertical().id_salt("sender-command-list").max_height(bounded_popup_height(ui, 260.0))
                             .show(ui, |ui| {
                                 for command in visible.iter().copied() {
                                     let scope = scope_label(ui.ctx(), &command.scope, groups, profiles);
@@ -295,7 +295,7 @@ impl NativeSenderPanel {
         let mut text = egui::RichText::new(text).size(chrome::text_size(ui, -1.5));
         if let Some(tint) = tint { text = text.color(tint); }
         let response = ui.add(egui::Button::new(text).min_size(egui::vec2(34.0, 24.0)).fill(fill).stroke(stroke))
-            .on_hover_text(format!("{}\n{} · {}", command.text, t(ending_label(command.ending)), scope_label(ui.ctx(), &command.scope, groups, profiles)));
+            .on_hover_text(format!("{}\n{} · {}", command.name, command.text, scope_label(ui.ctx(), &command.scope, groups, profiles)));
         let clicked = response.clicked();
         if clicked {
             if let Some(action) = make_send(&command.text, command.ending, ids, 1) { actions.push(action); }
@@ -349,14 +349,18 @@ impl NativeSenderPanel {
                 if let Some(profile) = active_profile {
                     scopes.push(CommandScope::Profile { id: profile.id.clone() });
                 }
-                for scope in scopes {
-                    if crate::native_titlebar::menu_radio(ui, command.scope == scope,
-                        &scope_label(ui.ctx(), &scope, groups, profiles)).clicked() {
-                        if self.draft.id == command.id { self.draft.scope = scope.clone(); }
-                        actions.push(NativeSenderAction::Update(SavedCommand { scope, ..command.clone() }));
-                        ui.close();
-                    }
-                }
+                egui::ScrollArea::vertical().id_salt("sender-context-scope-list")
+                    .max_height(bounded_popup_height(ui, 260.0)).show(ui, |ui| {
+                        for scope in scopes {
+                            let label = scope_label(ui.ctx(), &scope, groups, profiles);
+                            if crate::native_titlebar::menu_radio(ui, command.scope == scope, &label)
+                                .on_hover_text(&label).clicked() {
+                                if self.draft.id == command.id { self.draft.scope = scope.clone(); }
+                                actions.push(NativeSenderAction::Update(SavedCommand { scope, ..command.clone() }));
+                                ui.close();
+                            }
+                        }
+                    });
             });
             ui.separator();
             if crate::native_titlebar::menu_action(ui, t("Delete"), None, true).clicked() {
@@ -388,7 +392,12 @@ impl NativeSenderPanel {
             },
             Targets::Selected(ids) => if chrome::is_chinese(ui.ctx()) { format!("已选 {} 项", ids.len()) } else { format!("{} selected", ids.len()) },
         };
-        let toggle = chrome::select_toggle(ui, &label, 152.0);
+        let tooltip = match &self.targets {
+            Targets::Selected(ids) => sessions.iter().filter(|session| ids.contains(&session.id))
+                .map(|session| session.name.as_str()).collect::<Vec<_>>().join("\n"),
+            _ => label.clone(),
+        };
+        let toggle = chrome::select_toggle(ui, &label, 152.0).on_hover_text(tooltip);
         egui::Popup::from_toggle_button_response(&toggle).show(|ui| {
             ui.set_width(208.0);
             let count = sessions.iter().filter(|session| takes_input(session)).count();
@@ -400,19 +409,22 @@ impl NativeSenderPanel {
                 self.targets = Targets::All;
             }
             ui.separator();
-            for session in sessions.iter().filter(|session| takes_input(session)) {
-                let mut selected = matches!(&self.targets, Targets::Selected(ids) if ids.contains(&session.id));
-                if menu_checkbox(ui, &mut selected, &session.name, None).changed() {
-                    match &mut self.targets {
-                        Targets::Selected(ids) => {
-                            if selected { ids.push(session.id.clone()); }
-                            else { ids.retain(|id| id != &session.id); }
-                            if ids.is_empty() { self.targets = Targets::Current; }
+            egui::ScrollArea::vertical().id_salt("sender-target-list")
+                .max_height(bounded_popup_height(ui, 260.0)).show(ui, |ui| {
+                    for session in sessions.iter().filter(|session| takes_input(session)) {
+                        let mut selected = matches!(&self.targets, Targets::Selected(ids) if ids.contains(&session.id));
+                        if menu_checkbox(ui, &mut selected, &session.name, None).on_hover_text(&session.name).changed() {
+                            match &mut self.targets {
+                                Targets::Selected(ids) => {
+                                    if selected { ids.push(session.id.clone()); }
+                                    else { ids.retain(|id| id != &session.id); }
+                                    if ids.is_empty() { self.targets = Targets::Current; }
+                                }
+                                _ => self.targets = Targets::Selected(vec![session.id.clone()]),
+                            }
                         }
-                        _ => self.targets = Targets::Selected(vec![session.id.clone()]),
                     }
-                }
-            }
+                });
         });
     }
 
@@ -463,8 +475,11 @@ impl NativeSenderPanel {
                 egui::Popup::from_toggle_button_response(&save).show(|ui| {
                     ui.set_width(208.0);
                     ui.label(chrome::tr(ui.ctx(), if editing { "Update and list under" } else { "Save and list under" }));
-                    let mut scope = self.draft.scope.clone();
-                    if Self::scope_options(ui, groups, profiles, &mut scope) { picked = Some(scope); }
+                    egui::ScrollArea::vertical().id_salt("sender-save-scope-list")
+                        .max_height(bounded_popup_height(ui, 260.0)).show(ui, |ui| {
+                            let mut scope = self.draft.scope.clone();
+                            if Self::scope_options(ui, groups, profiles, &mut scope) { picked = Some(scope); }
+                        });
                 });
                 if let Some(scope) = picked {
                     self.draft.scope = scope;
@@ -500,8 +515,11 @@ impl NativeSenderPanel {
                 egui::Popup::from_toggle_button_response(&save).show(|ui| {
                     ui.set_width(208.0);
                     ui.label(chrome::tr(ui.ctx(), if editing { "Update and list under" } else { "Save and list under" }));
-                    let mut scope = self.draft.scope.clone();
-                    if Self::scope_options(ui, groups, profiles, &mut scope) { picked = Some(scope); }
+                    egui::ScrollArea::vertical().id_salt("sender-save-scope-list")
+                        .max_height(bounded_popup_height(ui, 260.0)).show(ui, |ui| {
+                            let mut scope = self.draft.scope.clone();
+                            if Self::scope_options(ui, groups, profiles, &mut scope) { picked = Some(scope); }
+                        });
                 });
                 if let Some(scope) = picked {
                     self.draft.scope = scope;
@@ -554,7 +572,7 @@ impl NativeSenderPanel {
 
     fn scope_options(ui: &mut egui::Ui, groups: &[SessionGroup], profiles: &[SessionProfile], scope: &mut CommandScope) -> bool {
         let mut picked = false;
-        if menu_radio(ui, *scope == CommandScope::Global, chrome::tr(ui.ctx(), "Global")).clicked() {
+        if menu_radio(ui, *scope == CommandScope::Global, chrome::tr(ui.ctx(), "Global")).on_hover_text(chrome::tr(ui.ctx(), "Global")).clicked() {
             *scope = CommandScope::Global;
             picked = true;
         }
@@ -562,21 +580,25 @@ impl NativeSenderPanel {
             SessionKind::Serial, SessionKind::Telnet] {
             let target = CommandScope::Kind { kind };
             let label = if chrome::is_chinese(ui.ctx()) { format!("{} 会话", chrome::tr(ui.ctx(), kind_label(kind))) } else { format!("{} sessions", kind_label(kind)) };
-            if menu_radio(ui, *scope == target, &label).clicked() { *scope = target; picked = true; }
+            if menu_radio(ui, *scope == target, &label).on_hover_text(&label).clicked() { *scope = target; picked = true; }
         }
         for group in groups {
             let target = CommandScope::Group { id: group.id.clone() };
             let label = if chrome::is_chinese(ui.ctx()) { format!("分组：{}", group.name) } else { format!("Group: {}", group.name) };
-            if menu_radio(ui, *scope == target, &label).clicked() { *scope = target; picked = true; }
+            if menu_radio(ui, *scope == target, &label).on_hover_text(&label).clicked() { *scope = target; picked = true; }
         }
         for profile in profiles {
             let target = CommandScope::Profile { id: profile.id.clone() };
             let label = if chrome::is_chinese(ui.ctx()) { format!("会话：{}", profile.name) } else { format!("Profile: {}", profile.name) };
-            if menu_radio(ui, *scope == target, &label).clicked() { *scope = target; picked = true; }
+            if menu_radio(ui, *scope == target, &label).on_hover_text(&label).clicked() { *scope = target; picked = true; }
         }
         picked
     }
 }
+fn bounded_popup_height(ui: &egui::Ui, preferred: f32) -> f32 {
+    preferred.min((ui.ctx().content_rect().height() - 48.0).max(24.0))
+}
+
 
 fn takes_input(session: &SessionInfo) -> bool {
     !matches!(session.kind, SessionKind::Ftp | SessionKind::Sftp)

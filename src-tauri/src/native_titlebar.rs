@@ -42,10 +42,18 @@ fn menu_item_colors(ui: &egui::Ui, hovered: bool, focused: bool, enabled: bool) 
     (bg, fg)
 }
 
-fn shortcut_fits(ui: &egui::Ui, rect: Rect, label_left: f32, label: &str, shortcut: &str) -> bool {
-    let label_width = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(text_size(ui, -1.0)), ui.visuals().text_color()).size().x;
-    let shortcut_width = ui.painter().layout_no_wrap(shortcut.to_owned(), FontId::proportional(text_size(ui, -3.0)), ui.visuals().text_color()).size().x;
-    label_left + label_width + 12.0 + shortcut_width <= rect.right() - MENU_SHORTCUT_RIGHT
+fn shortcut_width(ui: &egui::Ui, shortcut: &str) -> f32 {
+    ui.painter().layout_no_wrap(shortcut.to_owned(), FontId::proportional(text_size(ui, -3.0)), ui.visuals().text_color()).size().x
+}
+
+fn draw_menu_label(ui: &egui::Ui, rect: Rect, label: &str, left: f32, right: f32, color: Color32) {
+    let width = (rect.right() - right - left).max(0.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(), FontId::proportional(text_size(ui, -1.0)), color,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(Pos2::new(left, rect.center().y - galley.size().y / 2.0), galley, color);
 }
 
 pub(crate) fn menu_action(ui: &mut egui::Ui, label: &str, shortcut: Option<&str>, enabled: bool) -> egui::Response {
@@ -66,9 +74,12 @@ fn menu_action_inner(ui: &mut egui::Ui, label: &str, shortcut: Option<&str>, ena
     if let Some(icon) = icon {
         draw_icon(ui, Pos2::new(rect.left() + 16.0, rect.center().y), icon, foreground);
     }
-    ui.painter().text(Pos2::new(label_left, rect.center().y), Align2::LEFT_CENTER,
-        label, FontId::proportional(text_size(ui, -1.0)), foreground);
-    if let Some(shortcut) = shortcut.filter(|text| !text.is_empty() && shortcut_fits(ui, rect, label_left, label, text)) {
+    let shortcut = shortcut.filter(|text| !text.is_empty());
+    let shortcut_width_px = shortcut.map_or(0.0, |text| shortcut_width(ui, text));
+    let show_shortcut = shortcut.is_some() && shortcut_width_px + 12.0 <= rect.right() - MENU_SHORTCUT_RIGHT - label_left;
+    let label_right = if show_shortcut { MENU_SHORTCUT_RIGHT + shortcut_width_px + 12.0 } else { MENU_SHORTCUT_RIGHT };
+    draw_menu_label(ui, rect, label, label_left, label_right, foreground);
+    if let Some(shortcut) = shortcut.filter(|_| show_shortcut) {
         let color = if hovered || focused { foreground.gamma_multiply(0.75) } else { ui.visuals().weak_text_color() };
         ui.painter().text(Pos2::new(rect.right() - MENU_SHORTCUT_RIGHT, rect.center().y), Align2::RIGHT_CENTER,
             shortcut, FontId::proportional(text_size(ui, -3.0)), color);
@@ -82,12 +93,18 @@ pub(crate) fn menu_submenu_icon(ui: &mut egui::Ui, label: &str, icon: Icon,
     content: impl FnOnce(&mut egui::Ui)) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let button = egui::Button::new(egui::RichText::new(label).size(text_size(ui, -1.0))).min_size(Vec2::new(MENU_ITEM_WIDTH - MENU_LABEL_LEFT, MENU_ITEM_HEIGHT));
+        let button = egui::Button::new(egui::RichText::new(label).size(text_size(ui, -1.0)))
+            .min_size(Vec2::new(MENU_ITEM_WIDTH - MENU_LABEL_LEFT, MENU_ITEM_HEIGHT))
+            .corner_radius(6.0);
         ui.horizontal(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(Vec2::new(MENU_LABEL_LEFT, MENU_ITEM_HEIGHT), Sense::hover());
             draw_icon(ui, Pos2::new(icon_rect.left() + 16.0, icon_rect.center().y), icon,
                 ui.visuals().text_color());
-            egui::containers::menu::MenuButton::from_button(button).ui(ui, content);
+            ui.scope(|ui| {
+                ui.spacing_mut().button_padding.x = 0.0;
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                egui::containers::menu::MenuButton::from_button(button).ui(ui, content);
+            });
         });
     });
 }
@@ -110,9 +127,13 @@ pub(crate) fn menu_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, 
     } else {
         ui.painter().rect_stroke(mark_rect, 4.0, Stroke::new(1.0, mark_border), egui::StrokeKind::Inside);
     }
-    ui.painter().text(Pos2::new(rect.left() + MENU_LABEL_LEFT, rect.center().y), Align2::LEFT_CENTER,
-        label, FontId::proportional(text_size(ui, -1.0)), foreground);
-    if let Some(shortcut) = shortcut.filter(|text| !text.is_empty() && shortcut_fits(ui, rect, rect.left() + MENU_LABEL_LEFT, label, text)) {
+    let shortcut = shortcut.filter(|text| !text.is_empty());
+    let shortcut_width_px = shortcut.map_or(0.0, |text| shortcut_width(ui, text));
+    let show_shortcut = shortcut.is_some()
+        && shortcut_width_px + 12.0 <= rect.right() - MENU_SHORTCUT_RIGHT - rect.left() - MENU_LABEL_LEFT;
+    let label_right = if show_shortcut { MENU_SHORTCUT_RIGHT + shortcut_width_px + 12.0 } else { MENU_SHORTCUT_RIGHT };
+    draw_menu_label(ui, rect, label, rect.left() + MENU_LABEL_LEFT, label_right, foreground);
+    if let Some(shortcut) = shortcut.filter(|_| show_shortcut) {
         let color = if hovered || focused { foreground.gamma_multiply(0.75) } else { ui.visuals().weak_text_color() };
         ui.painter().text(Pos2::new(rect.right() - MENU_SHORTCUT_RIGHT, rect.center().y), Align2::RIGHT_CENTER,
             shortcut, FontId::proportional(text_size(ui, -3.0)), color);
@@ -134,8 +155,7 @@ pub(crate) fn menu_radio(ui: &mut egui::Ui, selected: bool, label: &str) -> egui
     let outline = if hovered || focused { foreground.gamma_multiply(0.75) } else { ui.visuals().weak_text_color().gamma_multiply(0.7) };
     ui.painter().circle_stroke(center, 6.5, Stroke::new(1.0, if selected { ui.visuals().selection.stroke.color } else { outline }));
     if selected { ui.painter().circle_filled(center, 3.2, ui.visuals().selection.stroke.color); }
-    ui.painter().text(Pos2::new(rect.left() + MENU_LABEL_LEFT, rect.center().y), Align2::LEFT_CENTER,
-        label, FontId::proportional(text_size(ui, -1.0)), foreground);
+    draw_menu_label(ui, rect, label, rect.left() + MENU_LABEL_LEFT, MENU_SHORTCUT_RIGHT, foreground);
     if focused { ui.painter().rect_stroke(rect.shrink(1.0), 6.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside); }
     if response.clicked() { ui.close(); }
     response

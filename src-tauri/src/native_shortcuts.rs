@@ -166,17 +166,30 @@ impl ShortcutDialog {
             ui.set_width(520.0);
             ui.heading(if zh { "键盘快捷键" } else { "Keyboard Shortcuts" });
             ui.separator();
-            egui::ScrollArea::vertical().max_height(620.0).show(ui, |ui| {
+            let footer_height = ui.spacing().interact_size.y * 2.0
+                + ui.spacing().item_spacing.y * 5.0
+                + if self.notice.is_some() { ui.text_style_height(&egui::TextStyle::Body) } else { 0.0 }
+                + 2.0;
+            let list_height = (ui.available_height() - footer_height).max(0.0);
+            egui::ScrollArea::vertical().max_height(list_height).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (name, command, mac, other) in COMMANDS {
                     let (english, chinese) = command.labels();
                     let (hint_english, hint_chinese) = command.hints();
                     let current = binding(&self.draft, name, mac, other);
                     ui.add_space(4.0);
+                    let row_width = ui.available_width();
+                    let clear_width = ui.spacing().interact_size.y;
+                    let record_width = (row_width * 0.28).clamp(92.0, 124.0);
+                    let description_width = (row_width
+                        - record_width
+                        - clear_width
+                        - ui.spacing().item_spacing.x * 2.0)
+                        .max(0.0);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.set_min_width(286.0);
-                            ui.set_max_width(286.0);
+                            ui.set_width(description_width);
+                            ui.set_max_width(description_width);
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.strong(if zh { chinese } else { english });
                             ui.label(egui::RichText::new(if zh { hint_chinese } else { hint_english }).size(crate::native_panel_style::text_size(ui, -3.0)).weak());
@@ -185,11 +198,13 @@ impl ShortcutDialog {
                             if zh { "请按快捷键…".into() } else { "Press keys…".into() }
                         } else if let Some(chord) = &current { chord.label() }
                         else if zh { "未设置".into() } else { "Unassigned".into() };
-                        if ui.add_sized([124.0, 26.0], egui::Button::new(label)).clicked() {
+                        if ui.add_sized([record_width, ui.spacing().interact_size.y], egui::Button::new(label)).clicked() {
                             self.notice = None;
                             self.recording = (self.recording != Some(command)).then_some(command);
                         }
-                        if ui.add_enabled(current.is_some(), egui::Button::new("×")).clicked() {
+                        let clear = crate::native_panel_style::secondary_button(ui, "×", current.is_some())
+                            .on_hover_text(if zh { "清除快捷键" } else { "Clear shortcut" });
+                        if clear.clicked() {
                             self.draft[name] = Value::Null;
                             self.recording = None;
                         }

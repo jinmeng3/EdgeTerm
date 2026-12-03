@@ -19,10 +19,11 @@ pub(super) struct Completion {
 
 impl Completion {
     pub(super) fn interact(&mut self, ui: &egui::Ui, store: &Store, session: &SessionInfo,
-        terminal: &Terminal, enabled: bool, erase: char) -> Option<String> {
+        terminal: &Terminal, terminal_rect: egui::Rect, grid: egui::Rect, cell: egui::Vec2, enabled: bool, erase: char) -> Option<String> {
         let prompt = current_prompt(terminal);
         let command = prompt.as_ref().map(|(_, line, start)| &line[*start..]);
-        self.sync(store, session, prompt.as_ref(), enabled);
+        let popup_visible = enabled && !self.composing
+            && popup_geometry(grid, terminal_rect, cell, terminal, prompt.as_ref(), self.rows.len()).is_some();
 
         if let Some(error) = store.poll_command_history_error() {
             eprintln!("Could not record terminal command: {error}");
@@ -42,7 +43,7 @@ impl Completion {
             }
             let Event::Key { key, pressed: true, modifiers, .. } = event else { return true; };
             if self.composing || edited { return true; }
-            match self.popup_key(*key, *modifiers, mac) {
+            match if popup_visible && !self.composing { self.popup_key(*key, *modifiers, mac) } else { None } {
                 Some(PopupKey::Down) => {
                     self.selected = Some(self.selected.map_or(0, |index| (index + 1).min(self.rows.len() - 1)));
                     self.reveal_selected = true;
@@ -84,29 +85,15 @@ impl Completion {
         if !response.response.has_focus() { return None; }
         let prompt = current_prompt(terminal);
         self.sync(store, session, prompt.as_ref(), true);
-        if self.rows.is_empty() || self.composing { return None; }
+        if self.composing { return None; }
 
-        let (marker, _, start) = prompt?;
-        let grid = response.response.rect.intersect(ui.clip_rect());
-        let cursor = terminal.cursor();
-        let cell = response.cell_size;
-        let row_height = 22.0;
-        let height = self.rows.len() as f32 * row_height;
-        let width = grid.width().min(420.0);
+        prompt.as_ref()?;
         let terminal_rect = response.response.rect;
-        let cursor_y = terminal_rect.top() + cursor.row as f32 * cell.y;
-        let below = cursor_y + cell.y + 2.0;
-        let above = cursor_y - 2.0;
-        let below_space = grid.bottom() - below;
-        let above_space = above - grid.top();
-        let opens_below = below_space >= height || below_space >= above_space;
-        let height = height.min(if opens_below { below_space } else { above_space });
-        if height < row_height || width <= row_height { return None; }
-        let column = prompt_column(terminal, marker, start);
-        let x = (terminal_rect.left() + column as f32 * cell.x).clamp(grid.left(), grid.right() - width);
-        let y = if opens_below { below } else { above - height };
-        let pos = egui::pos2(x, y);
-        let size = egui::vec2(width, height);
+        let grid = terminal_rect.intersect(ui.clip_rect());
+        let cell = response.cell_size;
+        let geometry = popup_geometry(grid, terminal_rect, cell, terminal, prompt.as_ref(), self.rows.len())?;
+        let PopupGeometry { pos, size, width, height } = geometry;
+        let row_height = 22.0;
         let id = response.response.id.with("completion");
         let font = egui::FontId::monospace(response.effective_font_size);
         let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
@@ -137,7 +124,9 @@ impl Completion {
                             let entry = ui.interact(label, id.with(("entry", index)), sense);
                             let delete = ui.interact(remove, id.with(("remove", index)), sense).on_hover_text(remove_hint);
                             let painter = ui.painter().with_clip_rect(rect);
-                            if Some(index) == self.selected || entry.hovered() || delete.hovered() {
+                            if Some(index) == self.selected {
+                                painter.rect_filled(rect, 2.0, colors.accent.gamma_multiply(0.22));
+                            } else if entry.hovered() || delete.hovered() {
                                 painter.rect_filled(rect, 2.0, colors.hover);
                             }
                             if reveal_selected && Some(index) == self.selected {
@@ -153,10 +142,10 @@ impl Completion {
                             } else {
                                 append(text, colors.text);
                             }
-                            let painter = painter.with_clip_rect(label);
-                            let galley = painter.layout_job(job);
-                            let text_pos = egui::pos2(label.left() + 8.0, label.center().y - galley.size().y / 2.0);
+                            let galley = ui.painter().layout_job(job);
+                            let text_pos = egui::pos2(label.left(), label.center().y - galley.size().y * 0.5);
                             painter.galley(text_pos, galley, colors.text);
+                            let _ = entry.clone().on_hover_text(text);
                             ui.painter().text(remove.center(), egui::Align2::CENTER_CENTER, "×",
                                 egui::FontId::proportional(crate::native_panel_style::text_size(ui, 1.0)), if delete.hovered() { colors.text } else { colors.muted });
                             if delete.clicked() { action = Some(PopupKey::Forget(index)); }
@@ -265,6 +254,37 @@ enum PopupKey {
 
 fn history_host(session: &SessionInfo) -> String {
     format!("{}:{}", session.protocol, session.address)
+}
+
+struct PopupGeometry {
+    pos: egui::Pos2,
+    size: egui::Vec2,
+    width: f32,
+    height: f32,
+}
+
+fn popup_geometry(grid: egui::Rect, terminal_rect: egui::Rect, cell: egui::Vec2, terminal: &Terminal,
+    prompt: Option<&(u64, String, usize)>, rows: usize) -> Option<PopupGeometry> {
+    if rows == 0 { return None; }
+    let (marker, _, start) = prompt?;
+    let cursor = terminal.cursor();
+    let row_height = 22.0;
+    let height = rows as f32 * row_height;
+    let width = grid.width().min(420.0);
+    let cursor_y = terminal_rect.top() + cursor.row as f32 * cell.y;
+    let below = cursor_y + cell.y + 2.0;
+    let above = cursor_y - 2.0;
+    let below_space = grid.bottom() - below;
+    let above_space = above - grid.top();
+    let opens_below = below_space >= height || below_space >= above_space;
+    let height = height.min(if opens_below { below_space } else { above_space });
+    if height < row_height || width <= row_height { return None; }
+    let column = prompt_column(terminal, *marker, *start);
+    let x = (terminal_rect.left() + column as f32 * cell.x).clamp(grid.left(), grid.right() - width);
+    let y = if opens_below { below } else { above - height };
+    let pos = egui::pos2(x, y);
+    let size = egui::vec2(width, height);
+    Some(PopupGeometry { pos, size, width, height })
 }
 
 fn current_prompt(terminal: &Terminal) -> Option<(u64, String, usize)> {

@@ -115,10 +115,14 @@ impl TerminalSearch {
         }
     }
 
-    pub(crate) fn show(&mut self, ui: &egui::Ui, terminal: &mut Terminal, rendered: &TerminalResponse) {
+    pub(crate) fn show(&mut self, ui: &egui::Ui, terminal: &mut Terminal, rendered: &TerminalResponse, workspace: Rect) {
         if !self.open { return; }
-        let rect = rendered.response.rect.intersect(ui.clip_rect());
-        if rect.width() < 120.0 || rect.height() < 35.0 { return; }
+        let terminal_rect = rendered.response.rect.intersect(ui.clip_rect());
+        let rect = if terminal_rect.width() < 120.0 || terminal_rect.height() < 35.0 {
+            workspace
+        } else {
+            terminal_rect
+        };
         let ctx = ui.ctx();
         let id = rendered.response.id.with("search");
         let query_id = id.with("query");
@@ -131,14 +135,14 @@ impl TerminalSearch {
         if self.focus {
             self.options = ctx.data(|data| data.get_temp(options_id)).unwrap_or_default();
         }
-        let width = (rect.width() - 10.0).min(432.0);
+        let width = (rect.width() - 10.0).clamp(0.0, 432.0);
         egui::Area::new(id).order(egui::Order::Foreground).movable(false)
             .fixed_pos(egui::pos2(rect.right() - width - 5.0, rect.top() + 5.0))
             .constrain_to(rect).show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(5)).show(ui, |ui| {
-                    ui.set_width(width - 12.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.set_width((width - 12.0).max(0.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         let active = ctx.memory(|memory| memory.has_focus(query_id));
                         let was_active = ctx.memory(|memory| memory.had_focus_last_frame(query_id));
                         if active || was_active {
@@ -157,7 +161,7 @@ impl TerminalSearch {
                             });
                         }
                         let mut field = egui::TextEdit::singleline(&mut self.text).id(query_id)
-                            .return_key(None).desired_width((width - 266.0).clamp(64.0, 190.0))
+                            .return_key(None).desired_width((width - 54.0).clamp(64.0, 190.0))
                             .hint_text(t("Find")).show(ui);
                         if std::mem::take(&mut self.focus) {
                             field.response.request_focus();
@@ -167,6 +171,10 @@ impl TerminalSearch {
                             }
                         }
                         dirty |= field.response.changed();
+                        close |= search_icon_button(ui, Icon::Close, t("Close"), false).clicked();
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
                         for (value, icon, hint) in [
                             (&mut self.options.case, Icon::CaseSensitive, "Match Case"),
                             (&mut self.options.word, Icon::WholeWord, "Match Whole Word"),
@@ -180,16 +188,15 @@ impl TerminalSearch {
                         toggle_scope |= search_icon_button(ui, Icon::ListSelection, t("Find in Selection"), self.scope.is_some()).clicked();
                         let count = self.matches.len();
                         let total = if count == MATCH_LIMIT { format!("{count}+") } else { count.to_string() };
-                        if !self.text.is_empty() && count == 0 {
+                        if self.error.is_none() && !self.text.is_empty() && count == 0 {
                             ui.label(t("No results"));
                         } else if let Some(index) = self.index {
                             ui.label(format!("{}/{total}", index + 1));
                         } else if count > 0 {
                             ui.label(total);
                         }
-                        if search_icon_button(ui, Icon::Up, t("Previous match"), false).clicked() { step = -1; }
-                        if search_icon_button(ui, Icon::Down, t("Next match"), false).clicked() { step = 1; }
-                        close |= search_icon_button(ui, Icon::Close, t("Close"), false).clicked();
+                        if ui.add_enabled_ui(count > 0, |ui| search_icon_button(ui, Icon::Up, t("Previous match"), false)).inner.clicked() { step = -1; }
+                        if ui.add_enabled_ui(count > 0, |ui| search_icon_button(ui, Icon::Down, t("Next match"), false)).inner.clicked() { step = 1; }
                     });
                     if let Some(error) = &self.error {
                         ui.colored_label(ui.visuals().error_fg_color, error);
