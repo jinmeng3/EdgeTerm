@@ -142,7 +142,7 @@ impl NativeApp {
             let mut payload = String::with_capacity(command.len() + job.ending.len());
             payload.push_str(command);
             payload.push_str(job.ending);
-            if let Err(error) = self.send_sender_input(id, job.target, &payload) {
+            if let Err(error) = self.send_terminal_input(id, job.target, &payload) {
                 self.notice = Some(format!("Sender action failed: {error}"));
                 return false;
             }

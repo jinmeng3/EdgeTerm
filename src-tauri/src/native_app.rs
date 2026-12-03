@@ -680,7 +680,7 @@ impl NativeApp {
         }
     }
 
-    fn send_sender_input(&mut self, id: &str, target: command::SenderTarget, text: &str) -> crate::error::Result<()> {
+    fn send_terminal_input(&mut self, id: &str, target: command::SenderTarget, text: &str) -> crate::error::Result<()> {
         if self.xmodem.contains_key(id) || self.zmodem.get(id).is_some_and(ZmodemBridge::is_active) {
             return Err(crate::error::AppError::new("A terminal file transfer is in progress"));
         }

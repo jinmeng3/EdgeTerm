@@ -434,7 +434,7 @@ impl NativeApp {
                 };
                 if let Some(target) = target {
                     let id = id.clone();
-                    if let Err(error) = self.send_sender_input(&id, target, &payload) {
+                    if let Err(error) = self.send_terminal_input(&id, target, &payload) {
                         self.notice = Some(error.to_string());
                     }
                 }
@@ -446,6 +446,11 @@ impl NativeApp {
             _ => {}
         }
     }
+}
+
+fn needs_paste_warning(text: &str) -> bool {
+    let body = text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\r', '\n'])).unwrap_or(text);
+    body.contains(['\r', '\n']) || text.encode_utf16().take(2049).count() > 2048
 }
 
 #[cfg(test)]
@@ -470,16 +475,6 @@ mod tests {
         assert!(matches!(events[5], Event::Key { pressed: false, .. }));
         assert!(matches!(events[6], Event::Key { pressed: true, .. }));
     }
-}
-
-fn needs_paste_warning(text: &str) -> bool {
-    let body = text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\r', '\n'])).unwrap_or(text);
-    body.contains(['\r', '\n']) || text.encode_utf16().take(2049).count() > 2048
-}
-
-#[cfg(test)]
-mod tests {
-    use super::needs_paste_warning;
 
     #[test]
     fn paste_confirmation_matches_line_break_and_utf16_limits() {
