@@ -51,8 +51,23 @@ impl NativeApp {
         }
         if !self.can_start_xmodem() { return; }
         let (path, send) = match request {
-            XmodemRequest::Send(size) => (rfd::FileDialog::new().pick_file(), Some(size)),
-            XmodemRequest::Receive => (rfd::FileDialog::new().set_file_name("received.bin").save_file(), None),
+            XmodemRequest::Send(size) => (
+                rfd::FileDialog::new()
+                    .set_title("Select a file to send with XMODEM")
+                    .add_filter("All files", &["*"])
+                    .set_directory(".")
+                    .pick_file(),
+                Some(size),
+            ),
+            XmodemRequest::Receive => (
+                rfd::FileDialog::new()
+                    .set_title("Save received XMODEM file")
+                    .add_filter("Binary files", &["bin"])
+                    .set_directory(".")
+                    .set_file_name("received.bin")
+                    .save_file(),
+                None,
+            ),
             XmodemRequest::Cancel => unreachable!(),
         };
         let Some(path) = path else { return; };
@@ -154,26 +169,71 @@ impl NativeApp {
         }
     }
 
-    pub(super) fn show_xmodem_progress(&mut self, ctx: &egui::Context, use_zh: bool) {
-        let Some((id, transfer)) = self.active.as_ref().and_then(|id| self.xmodem.get(id).map(|transfer| (id, transfer))) else { return; };
-        let mut cancel = false;
-        egui::Window::new(if use_zh { "XMODEM 传输" } else { "XMODEM transfer" })
-            .collapsible(false).anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -36.0]).show(ctx, |ui| {
-                ui.label(&transfer.name);
-                if let Some(total) = transfer.total.filter(|total| *total > 0) {
-                    ui.add(egui::ProgressBar::new((transfer.transferred as f32 / total as f32).min(1.0))
-                        .text(format!("{} / {total} bytes", transfer.transferred)));
-                } else {
-                    ui.label(format!("{} bytes", transfer.transferred));
-                }
-                cancel = ui.add_enabled(transfer.accepts_input(), egui::Button::new(if use_zh { "取消传输" } else { "Cancel transfer" })).clicked();
+    pub(super) fn show_transfer_progress(&mut self, ctx: &egui::Context, use_zh: bool) {
+        let mut transfers = self.xmodem.iter().map(|(id, transfer)| {
+            (id.clone(), transfer.name.clone(), transfer.transferred, transfer.total, true, transfer.accepts_input())
+        }).collect::<Vec<_>>();
+        transfers.extend(self.zmodem_progress.iter().map(|(id, (name, transferred, total))| {
+            (id.clone(), name.clone(), *transferred, Some(*total), false, true)
+        }));
+        if transfers.is_empty() { return; }
+        transfers.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut cancel = None;
+        egui::Window::new(if use_zh { "文件传输" } else { "File transfers" })
+            .collapsible(false)
+            .default_width(400.0)
+            .anchor(egui::Align2::LEFT_BOTTOM, [16.0, -36.0])
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for (id, name, transferred, total, is_xmodem, can_cancel) in &transfers {
+                            let session_name = self.terminals.get(id).map_or(id.as_str(), |terminal| terminal.info.name.as_str());
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.strong(name);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.add_enabled(*can_cancel, egui::Button::new(if use_zh { "取消传输" } else { "Cancel transfer" })).clicked() {
+                                            cancel = Some((id.clone(), *is_xmodem));
+                                        }
+                                    });
+                                });
+                                ui.label(egui::RichText::new(session_name).small().weak());
+                                let progress = total.filter(|total| *total > 0);
+                                let bytes = progress.map_or_else(|| format_size(*transferred, use_zh), |total| {
+                                    format!("{} / {}", format_size(*transferred, use_zh), format_size(total, use_zh))
+                                });
+                                if let Some(total) = progress {
+                                    ui.add(egui::ProgressBar::new((*transferred as f32 / total as f32).min(1.0)).text(bytes));
+                                } else {
+                                    ui.label(bytes);
+                                }
+                            });
+                        }
+                    });
             });
-        if cancel {
-            let id = id.clone();
-            if let Some(transfer) = self.xmodem.get_mut(&id) {
-                let actions = transfer.protocol.cancel();
-                self.apply_xmodem_actions(&id, actions);
+        if let Some((id, is_xmodem)) = cancel {
+            if is_xmodem {
+                if let Some(transfer) = self.xmodem.get_mut(&id) {
+                    let actions = transfer.protocol.cancel();
+                    self.apply_xmodem_actions(&id, actions);
+                }
+            } else {
+                self.cancel_zmodem(&id);
             }
         }
     }
+}
+
+fn format_size(bytes: u64, use_zh: bool) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 && use_zh { format!("{bytes} 字节") }
+    else if unit == 0 { format!("{bytes} B") }
+    else { format!("{value:.1} {}", UNITS[unit]) }
 }

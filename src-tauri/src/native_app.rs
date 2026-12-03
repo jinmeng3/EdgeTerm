@@ -259,7 +259,7 @@ pub struct NativeApp {
     pane_active: HashMap<String, String>,
     pane_tabs: HashMap<String, Vec<String>>,
     notice: Option<NativeNotice>,
-    host_key_change: Option<(String, crate::model::HostKeyChange)>,
+    host_key_changes: VecDeque<(String, crate::model::HostKeyChange)>,
     auth_prompts: VecDeque<(AuthPrompt, Vec<String>)>,
     preferences: NativePreferences,
     dock_interaction: docks::DockInteraction,
@@ -401,7 +401,7 @@ impl NativeApp {
             pane_tabs,
             pane_active,
             notice: None,
-            host_key_change: None,
+            host_key_changes: Default::default(),
             auth_prompts: VecDeque::new(),
             preferences,
             shortcut_dialog: None,
@@ -661,12 +661,16 @@ impl NativeApp {
             NativeSessionAction::CreateAndConnect(profile) => {
                 match self.state.store.save(profile) {
                     Ok(saved) => {
+                        self.profile_panel.close_editor();
                         let name = saved.name.clone();
                         self.refresh_profiles();
                         self.open_profile_by_data(saved, self.active_pane.clone());
                         self.notice = Some(NativeNotice { level: NoticeLevel::Connection, text: format!("Connecting to {name}…") });
                     }
-                    Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Profile operation failed: {error}") }),
+                    Err(error) => {
+                        self.profile_panel.set_editor_error(error.to_string());
+                        self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Profile operation failed: {error}") });
+                    }
                 }
                 return;
             }
@@ -675,7 +679,18 @@ impl NativeApp {
                 return;
             }
             NativeSessionAction::Create(profile) | NativeSessionAction::Update(profile) => {
-                self.state.store.save(profile).map(|_| ())
+                match self.state.store.save(profile) {
+                    Ok(_) => {
+                        self.profile_panel.close_editor();
+                        self.refresh_profiles();
+                        self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: "Session data saved".into() });
+                    }
+                    Err(error) => {
+                        self.profile_panel.set_editor_error(error.to_string());
+                        self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Profile operation failed: {error}") });
+                    }
+                }
+                return;
             }
             NativeSessionAction::Delete { profile_id } => self.state.store.delete(&profile_id),
             NativeSessionAction::Duplicate { profile_id } => {
@@ -796,7 +811,9 @@ impl NativeApp {
     }
     fn export_app_data(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("EdgeTerm data", &["edgeterm"])
+            .set_title(if self.preferences.language.starts_with("zh") { "导出 EdgeTerm 数据" } else { "Export EdgeTerm Data" })
+            .add_filter("EdgeTerm data (*.edgeterm)", &["edgeterm"])
+            .set_directory(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
             .set_file_name("EdgeTerm.edgeterm")
             .save_file()
         else {
@@ -831,7 +848,9 @@ impl NativeApp {
 
     fn choose_app_data_import(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("EdgeTerm data", &["edgeterm"])
+            .set_title(if self.preferences.language.starts_with("zh") { "导入 EdgeTerm 数据" } else { "Import EdgeTerm Data" })
+            .add_filter("EdgeTerm data (*.edgeterm)", &["edgeterm"])
+            .set_directory(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
             .pick_file()
         else {
             return;
@@ -850,6 +869,7 @@ impl NativeApp {
         let context = crate::ssh_config::Context::from_environment();
         let default_path = context.default_config_path();
         let Some(path) = rfd::FileDialog::new()
+            .set_title(if self.preferences.language.starts_with("zh") { "导入 OpenSSH 配置" } else { "Import OpenSSH Config" })
             .add_filter("OpenSSH config", &["config"])
             .set_directory(
                 default_path
@@ -1036,7 +1056,7 @@ impl NativeApp {
                     { FileOpener::SystemChooser }
                     #[cfg(not(windows))]
                     {
-                        let dialog = rfd::FileDialog::new();
+                        let dialog = rfd::FileDialog::new().set_title(if crate::native_panel_style::is_chinese(ctx) { "选择应用程序" } else { "Choose Application" });
                         #[cfg(target_os = "macos")]
                         let application = dialog.set_directory("/Applications").add_filter("Applications", &["app"]).pick_file();
                         #[cfg(not(target_os = "macos"))]
@@ -1060,7 +1080,9 @@ impl NativeApp {
             NativeFilerAction::CopyText(text) => ctx.copy_text(text),
             NativeFilerAction::Upload { directory } => self.upload_dialog = Some(directory),
             NativeFilerAction::UploadFolder { directory } => {
-                if let Some(source) = rfd::FileDialog::new().pick_folder() {
+                if let Some(source) = rfd::FileDialog::new()
+                    .set_title(if crate::native_panel_style::is_chinese(ctx) { "选择要上传的文件夹" } else { "Choose Folder to Upload" })
+                    .set_directory(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))).pick_folder() {
                     self.upload_filer_sources(vec![source], directory);
                 }
             }
@@ -1151,7 +1173,8 @@ impl NativeApp {
         let Some(entry) = entries.first() else { return Ok(()); };
         let dialog = rfd::FileDialog::new();
         let Some(session_id) = self.filer_target.clone() else {
-            if let Some(destination) = dialog.pick_folder() {
+            if let Some(destination) = dialog.set_title(if use_zh { "选择下载文件夹" } else { "Choose Download Folder" })
+                .set_directory(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))).pick_folder() {
                 self.start_local_copy(entries.into_iter().map(|entry| PathBuf::from(entry.path)).collect(),
                     destination.to_string_lossy().into_owned());
             }
@@ -1159,14 +1182,17 @@ impl NativeApp {
         };
         if entries.len() == 1 && !entry.is_dir {
             crate::session::transfer::safe_local_child(Path::new(""), &entry.name)?;
-            if let Some(destination) = dialog.set_file_name(&entry.name).save_file() {
+            if let Some(destination) = dialog.set_title(if use_zh { "保存下载文件" } else { "Save Downloaded File" })
+                .set_directory(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+                .set_file_name(&entry.name).save_file() {
                 self.start_remote_transfer(session_id, TransferDirection::Download, vec![
                     (destination.to_string_lossy().into_owned(), entry.path.clone(), false),
                 ]);
             }
             return Ok(());
         }
-        let Some(destination) = dialog.pick_folder() else { return Ok(()); };
+        let Some(destination) = dialog.set_title(if use_zh { "选择下载文件夹" } else { "Choose Download Folder" })
+            .set_directory(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))).pick_folder() else { return Ok(()); };
         let present = fs_local::list(&destination.to_string_lossy())?;
         let files = entries.iter().map(|entry| {
             let path = crate::session::transfer::safe_local_child(&destination, &entry.name)?;
@@ -1332,6 +1358,8 @@ impl NativeApp {
         };
         let actions = if accept {
             let Some(path) = rfd::FileDialog::new()
+                .set_title(if self.preferences.language.starts_with("zh") { "保存收到的 ZMODEM 文件" } else { "Save Incoming ZMODEM File" })
+                .set_directory(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
                 .set_file_name(&offer.name)
                 .save_file()
             else {
@@ -1429,9 +1457,7 @@ impl NativeApp {
             let _ = self.state.auth_prompts.answer(&prompt.id, None);
             false
         });
-        if self.host_key_change.as_ref().is_some_and(|(owner, _)| owner == id) {
-            self.host_key_change = None;
-        }
+        self.host_key_changes.retain(|(owner, _)| owner != id);
         match native_services::close_session_native(&self.state, id) {
             Ok(()) => {
                 self.filer_jobs.clear(id);
@@ -1686,7 +1712,7 @@ impl NativeApp {
                 }
                 Ok(OpenSessionOutcome::HostKeyChanged { change }) => {
                     if self.terminals.contains_key(&opened.id) {
-                        self.host_key_change = Some((opened.id, change));
+                        self.host_key_changes.push_back((opened.id, change));
                     }
                 }
                 Err(error) => {
@@ -1967,14 +1993,14 @@ impl NativeApp {
         }
     }
 
-    fn show_menu_dialog(&mut self, ctx: &egui::Context, use_zh: bool) {
+    fn show_menu_dialog(&mut self, ctx: &egui::Context, use_zh: bool, prompt_escape: bool) {
         let Some(dialog) = self.menu_dialog else { return; };
         let tr = |en, zh| if use_zh { zh } else { en };
         let mut confirm_clicked = false;
         let mut cancel_clicked = false;
         let modal = egui::Modal::new(egui::Id::unique("native-menu-dialog")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
-            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.set_max_height(ctx.content_rect().height() * 0.82);
             let confirm = match dialog {
                 MenuDialog::ClearHistory => {
                     ui.heading(tr("Clear Command History", "清除命令历史"));
@@ -2000,22 +2026,30 @@ impl NativeApp {
                         ui.label(tr("Made by miskin", "作者 miskin"));
                         ui.hyperlink_to("github.com/jinmeng3/EdgeTerm", "https://github.com/jinmeng3/EdgeTerm");
                     });
-                    ui.collapsing(tr("Material Icon Theme license", "Material Icon Theme 许可证"), |ui| {
-                        ui.label(crate::native_file_icons::LICENSE);
+                    egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.55).show(ui, |ui| {
+                        ui.collapsing(tr("Material Icon Theme license", "Material Icon Theme 许可证"), |ui| {
+                            ui.label(crate::native_file_icons::LICENSE);
+                        });
                     });
                     None
                 }
             };
-            if let Some(label) = confirm {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    confirm_clicked = ui.button(label).clicked();
-                    cancel_clicked = ui.button(tr("Cancel", "取消")).clicked();
-                });
-            }
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let cancel = ui.button(tr("Close", "关闭"));
+                if let Some(label) = confirm {
+                    let confirm = if matches!(dialog, MenuDialog::RestoreDefaults) {
+                        crate::native_panel_style::danger_button(ui, label, true)
+                    } else { crate::native_panel_style::primary(ui, label, true) };
+                    if !confirm.has_focus() && !cancel.has_focus() { cancel.request_focus(); }
+                    confirm_clicked = confirm.clicked();
+                } else if !cancel.has_focus() {
+                    cancel.request_focus();
+                }
+                cancel_clicked = cancel.clicked();
+            });
         });
-        if confirm_clicked || cancel_clicked || modal.should_close() { self.menu_dialog = None; }
+        if confirm_clicked || cancel_clicked || modal.should_close() || (modal.is_top_modal && prompt_escape) { self.menu_dialog = None; }
         if !confirm_clicked { return; }
         match dialog {
             MenuDialog::ClearHistory => {
@@ -2046,38 +2080,35 @@ impl NativeApp {
         let tr = |en, zh| if use_zh { zh } else { en };
         let dialog = egui::Modal::new(egui::Id::unique("native-close-prompt")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 410.0));
+            ui.set_max_height(ctx.content_rect().height() * 0.82);
             let count = live.len();
-            let limit = if quitting { 4 } else { 6 };
             if quitting {
                 ui.heading(tr("Quit EdgeTerm", "退出 EdgeTerm"));
                 ui.label(if use_zh { format!("还有 {count} 个活动会话，确定退出吗？") }
                     else if count == 1 { "Quit with 1 active session?".to_owned() }
                     else { format!("Quit with {count} active sessions?") });
-            } else if let [terminal] = live.as_slice() {
+            } else if count == 1 {
                 ui.heading(tr("Close Session", "关闭会话"));
-                ui.label(if use_zh { format!("关闭 {}？", terminal.info.name) }
-                    else { format!("Close {}?", terminal.info.name) });
             } else {
                 ui.heading(tr("Close Sessions", "关闭会话"));
                 ui.label(if use_zh { format!("关闭 {count} 个会话？") }
                     else { format!("Close {count} sessions?") });
             }
             ui.separator();
-            for terminal in live.iter().take(limit) {
-                let info = &terminal.info;
-                if quitting {
-                    ui.label(format!("{} · {}", info.name, info.protocol));
-                } else if count == 1 {
-                    ui.label(format!("{} · {}", info.protocol, info.address));
-                } else {
-                    ui.label(format!("{} · {} · {}", info.name, info.protocol, info.address));
+            let limit = if quitting { 4 } else { 6 };
+            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.42).show(ui, |ui| {
+                for terminal in live.iter().take(limit) {
+                    let info = &terminal.info;
+                    ui.strong(&info.name);
+                    ui.weak(if quitting { info.protocol.clone() } else { format!("{} · {}", info.protocol, info.address) });
+                    ui.add_space(4.0);
                 }
-            }
-            if count > limit {
-                let remaining = count - limit;
-                ui.label(if use_zh { format!("… 以及另外 {remaining} 个会话") }
-                    else { format!("… and {remaining} more sessions") });
-            }
+                if count > limit {
+                    let remaining = count - limit;
+                    ui.label(if use_zh { format!("… 以及另外 {remaining} 个会话") }
+                        else { format!("… and {remaining} more sessions") });
+                }
+            });
             let connecting = live.iter().any(|terminal| terminal.connection == Connection::Connecting);
             let connected = live.iter().any(|terminal| terminal.connection == Connection::Connected);
             ui.label(egui::RichText::new(match (quitting, connecting, connected, count) {
@@ -2091,10 +2122,10 @@ impl NativeApp {
             ui.separator();
             let confirm_label = if quitting { tr("Quit", "退出") } else { tr("Close", "关闭") };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let confirm = ui.add(egui::Button::new(egui::RichText::new(confirm_label).color(egui::Color32::WHITE))
-                    .fill(ui.visuals().error_fg_color)).clicked();
-                let cancel = ui.button(tr("Cancel", "取消")).clicked();
-                (confirm, cancel)
+                let confirm = crate::native_panel_style::danger_button(ui, confirm_label, true);
+                let cancel = ui.button(tr("Cancel", "取消"));
+                if !confirm.has_focus() && !cancel.has_focus() { cancel.request_focus(); }
+                (confirm.clicked(), cancel.clicked())
             }).inner
         });
         let (confirm, cancel) = dialog.inner;
@@ -2133,6 +2164,7 @@ impl eframe::App for NativeApp {
             self.filer_jobs.cancel_stage(self.filer_target.as_deref().unwrap_or_default());
         }
         self.poll_messages(ui.ctx());
+        self.host_key_changes.retain(|(id, _)| self.terminals.get(id).is_some_and(|terminal| terminal.connection != Connection::Closed));
         let ctx = ui.ctx().clone();
         self.update_command_activity();
         let use_zh = self.preferences.language.starts_with("zh");
@@ -2144,30 +2176,27 @@ impl eframe::App for NativeApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_prompt = Some(ClosePrompt::Quit);
         }
+        let close_enter = false;
+        let close_escape = self.close_prompt.is_some()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let modal_prompt = !self.host_key_changes.is_empty() || !self.auth_prompts.is_empty()
+            || self.confirm_remove.is_some() || self.upload_dialog.is_some() || self.confirm_download.is_some()
+            || self.filer_size_result.is_some() || self.pending_app_import.is_some() || self.pending_ssh_import.is_some()
+            || self.save_session_profile.is_some() || self.settings_draft.is_some() || self.menu_dialog.is_some()
+            || self.close_prompt.is_some() || self.profile_panel.has_open_modal()
+            || self.terminals.values().any(|terminal| terminal.interaction.prompt.is_some()) || self.shortcut_dialog.is_some();
         #[cfg(target_os = "macos")]
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::MAC_CMD, egui::Key::Q)) {
+        if !modal_prompt && ctx.input_mut(|input| input.consume_key(egui::Modifiers::MAC_CMD, egui::Key::Q)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        let (close_enter, close_escape) = if self.close_prompt.is_some() {
-            ctx.input_mut(|input| (
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            ))
-        } else { (false, false) };
-        let modal_prompt = self.host_key_change.is_some() || !self.auth_prompts.is_empty()
-            || self.confirm_remove.is_some() || self.upload_dialog.is_some() || self.confirm_download.is_some();
-        let modal_prompt = modal_prompt || self.filer_size_result.is_some();
-        let (prompt_enter, prompt_escape) = if modal_prompt && self.close_prompt.is_none() {
-            ctx.input_mut(|input| (
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            ))
-        } else { (false, false) };
+        let prompt_enter = false;
+        let prompt_escape = modal_prompt && self.close_prompt.is_none() && self.shortcut_dialog.is_none()
+            && !self.profile_panel.has_open_modal()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if let Some(dialog) = &mut self.shortcut_dialog {
             dialog.capture(&ctx, use_zh);
         } else {
-            self.process_shortcuts(&ctx, self.settings_draft.is_none() && self.menu_dialog.is_none()
-                && self.close_prompt.is_none() && !modal_prompt);
+            self.process_shortcuts(&ctx, !modal_prompt);
         }
         let mut preferences_changed = false;
         let mut file_action = None;
@@ -2537,7 +2566,8 @@ impl eframe::App for NativeApp {
             Some(4) => {
                 if self.active.is_none() {
                     self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: "Open a session before sending files with ZMODEM".into() });
-                } else if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                } else if let Some(paths) = rfd::FileDialog::new().set_title(if use_zh { "选择要发送的文件" } else { "Choose Files to Send" })
+                    .set_directory(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))).pick_files() {
                     self.start_zmodem_send(paths);
                 }
             }
@@ -2590,27 +2620,34 @@ impl eframe::App for NativeApp {
             .collect();
         let mut ssh_decision = None;
         if let Some((preview, selected, include_new, include_existing, group_id)) = self.pending_ssh_import.as_mut() {
-            egui::Window::new(tr("Import OpenSSH config", "导入 OpenSSH 配置"))
-                .collapsible(false)
-                .default_width(560.0)
-                .show(&ctx, |ui| {
-                    ui.label(&preview.path);
+            let modal = egui::Modal::new(egui::Id::unique("native-ssh-import")).show(&ctx, |ui| {
+                ui.set_width(import_modal_width(ctx.content_rect().width()));
+                ui.set_max_height(ctx.content_rect().height() * 0.86);
+                ui.heading(tr("Import OpenSSH config", "导入 OpenSSH 配置"));
+                ui.separator();
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() * 0.86 - 180.0).max(100.0)).show(ui, |ui| {
+                    ui.weak(tr("Source file", "来源文件"));
+                    ui.add(egui::Label::new(&preview.path).wrap());
                     let new_count = preview.entries.iter().zip(selected.iter()).filter(|(entry, checked)| entry.existing_id.is_none() && **checked).count();
                     let update_count = preview.entries.iter().zip(selected.iter()).filter(|(entry, checked)| entry.existing_id.is_some() && **checked).count();
                     ui.horizontal(|ui| {
                         ui.checkbox(include_new, tr("Include new", "包含新会话"));
                         ui.checkbox(include_existing, tr("Update existing", "更新已有会话"));
                     });
-                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        for (entry, selected) in preview.entries.iter().zip(selected.iter_mut()) {
-                            let existing = entry.existing_id.is_some();
-                            let category_enabled = if existing { *include_existing } else { *include_new };
-                            let status = if existing { tr(" (update existing)", "（更新已有会话）") } else { "" };
-                            ui.add_enabled_ui(category_enabled, |ui| {
-                                ui.checkbox(selected, format!("{}  {}@{}:{}{}", entry.alias, entry.username, entry.host, entry.port, status));
+                    for (entry, selected) in preview.entries.iter().zip(selected.iter_mut()) {
+                        let existing = entry.existing_id.is_some();
+                        let category_enabled = if existing { *include_existing } else { *include_new };
+                        let status = if existing { tr("Update existing", "更新已有会话") } else { tr("New", "新增") };
+                        ui.add_enabled_ui(category_enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(selected, "");
+                                ui.vertical(|ui| {
+                                    ui.strong(&entry.alias);
+                                    ui.weak(format!("{}@{}:{} · {status}", entry.username, entry.host, entry.port));
+                                });
                             });
-                        }
-                    });
+                        });
+                    }
                     let group_name = group_id.as_ref().and_then(|id| ssh_groups.iter().find(|group| &group.id == id))
                         .map(|group| group.name.as_str()).unwrap_or(tr("No group", "无分组"));
                     egui::ComboBox::from_label(tr("Save under group", "保存到分组"))
@@ -2621,14 +2658,8 @@ impl eframe::App for NativeApp {
                     let selected_new = if *include_new { new_count } else { 0 };
                     let selected_updates = if *include_existing { update_count } else { 0 };
                     let selected_total = selected_new + selected_updates;
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}: {selected_total}  ·  {}: {selected_new}  ·  {}: {selected_updates}",
-                            tr("Selected", "已选"), tr("New", "新增"), tr("Updates", "更新")));
-                        if ui.add_enabled(selected_total > 0, egui::Button::new(tr("Import selected", "导入选中项"))).clicked() {
-                            ssh_decision = Some(true);
-                        }
-                        if ui.button(tr("Cancel", "取消")).clicked() { ssh_decision = Some(false); }
-                    });
+                    ui.label(format!("{}: {selected_total}  ·  {}: {selected_new}  ·  {}: {selected_updates}",
+                        tr("Selected", "已选"), tr("New", "新增"), tr("Updates", "更新")));
                 });
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2724,10 +2755,12 @@ impl eframe::App for NativeApp {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(icon).color(color).size(18.0).strong());
                                 ui.vertical(|ui| {
+                                    ui.set_max_width(350.0);
                                     ui.label(egui::RichText::new(title).color(color).strong());
-                                    ui.label(&notice.text);
+                                    ui.add(egui::Label::new(&notice.text).wrap());
                                 });
-                                if ui.small_button("×").on_hover_text(tr("Dismiss", "关闭提示")).clicked() {
+                                let dismiss_button = ui.add_sized([24.0, 24.0], egui::Button::new("×"));
+                                if dismiss_button.on_hover_text(tr("Dismiss", "关闭提示")).clicked() {
                                     dismiss = true;
                                 }
                             });
@@ -2769,7 +2802,7 @@ impl eframe::App for NativeApp {
 
         self.show_workspace(ui, &palette(self.preferences.theme), use_zh);
         self.show_terminal_prompt(&ctx, use_zh);
-        self.show_menu_dialog(&ctx, use_zh);
+        self.show_menu_dialog(&ctx, use_zh, prompt_escape);
         if let Some(mut profile) = self.save_session_profile.take() {
             let modal = egui::Modal::new(egui::Id::unique("native-save-session")).show(&ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
@@ -2777,20 +2810,23 @@ impl eframe::App for NativeApp {
                 ui.heading(if use_zh { "保存会话" } else { "Save Session" });
                 ui.separator();
                 ui.label(if use_zh { "会话名称" } else { "Session name" });
-                ui.text_edit_singleline(&mut profile.name);
+                let name = ui.add(egui::TextEdit::singleline(&mut profile.name)
+                    .desired_width(f32::INFINITY)
+                    .return_key(None));
                 ui.add_space(8.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let save = ui.add_enabled_ui(!profile.name.trim().is_empty(), |ui| {
-                        crate::native_panel_style::primary(ui, if use_zh { "保存" } else { "Save" }, true).clicked()
+                        crate::native_panel_style::primary(ui, if use_zh { "保存" } else { "Save" }, true)
                     }).inner;
-                    let cancel = ui.button(if use_zh { "取消" } else { "Cancel" }).clicked();
-                    (save, cancel)
+                    let cancel = ui.button(if use_zh { "取消" } else { "Cancel" });
+                    if !name.has_focus() && !save.has_focus() && !cancel.has_focus() { cancel.request_focus(); }
+                    (save.clicked(), cancel.clicked())
                 }).inner
             });
             if modal.inner.0 {
                 profile.id.clear();
                 self.apply_action(NativeSessionAction::Create(profile));
-            } else if !modal.inner.1 && !modal.should_close() {
+            } else if !modal.inner.1 && !modal.should_close() && !(modal.is_top_modal && prompt_escape) {
                 self.save_session_profile = Some(profile);
             }
         }
@@ -2804,7 +2840,7 @@ impl eframe::App for NativeApp {
             });
             if let Some(action) = modal.inner {
                 self.apply_settings_action(action, &ctx);
-            } else if !modal.should_close() {
+            } else if !modal.should_close() && !(modal.is_top_modal && prompt_escape) {
                 self.settings_draft = Some(draft);
             }
         }
@@ -2824,9 +2860,12 @@ impl eframe::App for NativeApp {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.heading(tr("Calculated size", "计算结果"));
                 ui.separator();
-                ui.label(name);
+                ui.add(egui::Label::new(name).wrap());
                 let label = if *is_dir { tr("Folder size", "文件夹大小") } else { tr("File size", "文件大小") };
-                ui.label(format!("{label}: {}", crate::native_filer::format_bytes(*size)));
+                egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
+                    ui.label(egui::RichText::new(label).weak().size(14.0));
+                    ui.label(egui::RichText::new(crate::native_filer::format_bytes(*size)).strong().size(30.0).color(ui.visuals().text_color()));
+                });
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     crate::native_panel_style::primary(ui, tr("OK", "确定"), true).clicked()
@@ -2839,21 +2878,25 @@ impl eframe::App for NativeApp {
         if let Some((path, is_dir)) = self.confirm_remove.clone() {
             let modal = egui::Modal::new(egui::Id::unique("native-delete-entry")).show(&ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                ui.set_max_height(ctx.content_rect().height() * 0.78);
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.heading(if is_dir { tr("Delete Folder", "删除文件夹") } else { tr("Delete File", "删除文件") });
                 ui.separator();
-                ui.label(if use_zh { format!("确定删除 {path}？") } else { format!("Delete {path}?") });
-                ui.weak(if is_dir {
-                    tr("Only an empty folder can be deleted. This cannot be undone.", "只能删除空文件夹。此操作无法撤销。")
-                } else {
-                    tr("The file will be removed. This cannot be undone.", "文件将被删除。此操作无法撤销。")
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.42).show(ui, |ui| {
+                    ui.strong(if use_zh { format!("确定删除 {path}？") } else { format!("Delete {path}?") });
+                    ui.label(if is_dir {
+                        tr("Only an empty folder can be deleted.", "只能删除空文件夹。")
+                    } else {
+                        tr("The file will be removed.", "文件将被删除。")
+                    });
+                    ui.weak(tr("This cannot be undone.", "此操作无法撤销。"));
                 });
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let confirm = ui.add(egui::Button::new(egui::RichText::new(tr("Delete", "删除")).color(egui::Color32::WHITE))
-                        .fill(ui.visuals().error_fg_color)).clicked();
-                    let cancel = ui.button(tr("Cancel", "取消")).clicked();
-                    (confirm, cancel)
+                    let confirm = crate::native_panel_style::danger_button(ui, tr("Delete", "删除"), true);
+                    let cancel = ui.button(tr("Cancel", "取消"));
+                    if !confirm.has_focus() && !cancel.has_focus() { cancel.request_focus(); }
+                    (confirm.clicked(), cancel.clicked())
                 }).inner
             });
             if modal.inner.1 || (modal.is_top_modal && prompt_escape) || modal.should_close() {
@@ -2867,16 +2910,23 @@ impl eframe::App for NativeApp {
             if self.filer_target.as_deref() == Some(&confirmation.session_id) {
                 let modal = egui::Modal::new(egui::Id::unique("native-filer-download")).show(&ctx, |ui| {
                     ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                    ui.set_max_height(ctx.content_rect().height() * 0.78);
                     ui.spacing_mut().item_spacing.y = 10.0;
                     ui.heading(tr("Download", "下载"));
                     ui.separator();
-                    ui.label(&confirmation.message);
+                    egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.46).show(ui, |ui| {
+                        ui.strong(if confirmation.merge { tr("Existing folders will be merged.", "现有文件夹将合并。") }
+                            else { tr("Same-name files will be replaced; folders will be merged.", "同名文件将被替换；文件夹将合并。") });
+                        ui.add(egui::Label::new(&confirmation.message).wrap());
+                    });
                     ui.separator();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = if confirmation.merge { tr("Merge", "合并") } else { tr("Replace", "替换") };
-                        let confirm = crate::native_panel_style::primary(ui, label, true).clicked();
-                        let cancel = ui.button(tr("Cancel", "取消")).clicked();
-                        (confirm, cancel)
+                        let confirm = if confirmation.merge { crate::native_panel_style::primary(ui, label, true) }
+                            else { crate::native_panel_style::danger_button(ui, label, true) };
+                        let cancel = ui.button(tr("Cancel", "取消"));
+                        if !confirm.has_focus() && !cancel.has_focus() { cancel.request_focus(); }
+                        (confirm.clicked(), cancel.clicked())
                     }).inner
                 });
                 if modal.inner.0 || (modal.is_top_modal && prompt_enter) {
@@ -2889,23 +2939,31 @@ impl eframe::App for NativeApp {
         if let Some(directory) = self.upload_dialog.clone() {
             let modal = egui::Modal::new(egui::Id::unique("native-upload")).show(&ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                ui.set_max_height(ctx.content_rect().height() * 0.78);
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.heading(tr("Upload Files", "上传文件"));
                 ui.separator();
-                ui.label(if use_zh { format!("上传到 {directory}") } else { format!("Upload into {directory}") });
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.4).show(ui, |ui| {
+                    ui.strong(tr("Upload destination", "上传目标"));
+                    ui.add(egui::Label::new(if use_zh { format!("上传到 {directory}") } else { format!("Upload into {directory}") }).wrap());
+                });
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cancel = ui.button(tr("Cancel", "取消")).clicked();
-                    let folder = ui.button(tr("Choose folders", "选择文件夹")).clicked();
-                    let files = crate::native_panel_style::primary(ui, tr("Choose files", "选择文件"), true).clicked();
-                    (files, folder, cancel)
+                    let cancel = ui.button(tr("Cancel", "取消"));
+                    let folder = ui.button(tr("Choose folders", "选择文件夹"));
+                    let files = crate::native_panel_style::primary(ui, tr("Choose files", "选择文件"), true);
+                    if !files.has_focus() && !folder.has_focus() && !cancel.has_focus() { cancel.request_focus(); }
+                    (files.clicked(), folder.clicked(), cancel.clicked())
                 }).inner
             });
             let (files_selected, folder_selected, cancel) = modal.inner;
             let cancelled = cancel || (modal.is_top_modal && prompt_escape) || modal.should_close();
             if files_selected || folder_selected {
                 self.upload_dialog = None;
-                let dialog = rfd::FileDialog::new();
+                let dialog = rfd::FileDialog::new().set_title(if use_zh {
+                    if folder_selected { "选择要上传的文件夹" } else { "选择要上传的文件" }
+                } else if folder_selected { "Choose Folders to Upload" } else { "Choose Files to Upload" })
+                    .set_directory(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
                 let sources = if folder_selected { dialog.pick_folders() } else { dialog.pick_files() };
                 if let Some(sources) = sources {
                     self.upload_filer_sources(sources, directory);
@@ -2914,36 +2972,60 @@ impl eframe::App for NativeApp {
                 self.upload_dialog = None;
             }
         }
-        if let Some((id, change)) = self.host_key_change.clone() {
+        if let Some((id, change)) = self.host_key_changes.front().cloned() {
             let modal = egui::Modal::new(egui::Id::unique("native-host-key-change")).show(&ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
+                ui.set_width((ctx.content_rect().width() - 40.0).clamp(280.0, 520.0));
+                ui.set_max_height(ctx.content_rect().height() * 0.86);
                 ui.spacing_mut().item_spacing.y = 10.0;
-                ui.heading(tr("Host Key Changed", "主密钥已更改"));
+                let tab_name = self.terminals.get(&id).map(|session| session.info.name.as_str()).unwrap_or(&id);
+                ui.heading(tr("SSH Host Key Changed", "SSH 主机密钥已更改"));
+                ui.weak(tab_name);
                 ui.separator();
-                ui.label(format!("{}:{} {}", change.host, change.port,
-                    tr("presented a key that differs from the recorded key.", "提供的密钥与已记录的密钥不同。")));
-                ui.label(format!("{} · {} {}", tr("New key", "新密钥"), change.key_type, change.fingerprint));
-                ui.label(format!("{} · {}:{}", tr("Recorded in", "记录于"), change.known_hosts, change.line));
-                let key_family = ["ed25519", "ecdsa", "rsa"].into_iter()
-                    .find(|family| change.key_type.contains(family)).unwrap_or("<type>");
-                ui.weak(tr("Compare the fingerprint with the server before accepting. Acceptance replaces the keys recorded for this host.",
-                    "接受前请与服务器核对指纹。接受将替换此主机已记录的密钥。"));
-                ui.monospace(format!("ssh-keygen -lf /etc/ssh/ssh_host_{key_family}_key.pub"));
+                let mut copy_focused = false;
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.58).show(ui, |ui| {
+                    ui.add(egui::Label::new(if use_zh { format!("会话 {tab_name} 连接到 {}:{} 时，主机密钥与已记录的密钥不同。", change.host, change.port) }
+                        else { format!("Session {tab_name} received a host key that differs from the recorded key for {}:{}.", change.host, change.port) }).wrap());
+                    ui.label(format!("{} · {}", tr("New fingerprint", "新指纹"), change.key_type));
+                    egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            egui::ScrollArea::horizontal().id_salt("host-key-fingerprint").show(ui, |ui| {
+                                ui.monospace(egui::RichText::new(&change.fingerprint).strong().color(ui.visuals().warn_fg_color));
+                            });
+                            let copy = ui.button(tr("Copy", "复制"));
+                            copy_focused = copy.has_focus();
+                            if copy.clicked() { ctx.copy_text(change.fingerprint.clone()); }
+                        });
+                    });
+                    ui.add(egui::Label::new(format!("{} · {}:{}", tr("Known-hosts entry", "known_hosts 记录"), change.known_hosts, change.line)).wrap());
+                    let key_family = ["ed25519", "ecdsa", "rsa"].into_iter().find(|family| change.key_type.contains(family)).unwrap_or("<type>");
+                    ui.separator();
+                    ui.strong(tr("Verify before accepting", "接受前请先核验"));
+                    ui.label(tr("Use a trusted channel to ask the server administrator for the host-key fingerprint, then compare it with the fingerprint above.",
+                        "请通过可信渠道向服务器管理员确认主机密钥指纹，并与上方指纹逐字核对。"));
+                    egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                        egui::ScrollArea::horizontal().id_salt("host-key-command").show(ui, |ui| {
+                            ui.monospace(format!("ssh-keygen -lf /etc/ssh/ssh_host_{key_family}_key.pub"));
+                        });
+                    });
+                    ui.strong(tr("What acceptance does", "接受后的影响"));
+                    ui.label(tr("Accepting replaces the host key recorded for this host. Continue only if the fingerprint has been independently verified.",
+                        "接受后将替换此主机已记录的密钥。只有在通过独立渠道核验指纹后才应继续。"));
+                });
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let accept = ui.add(egui::Button::new(egui::RichText::new(tr("Accept New Key", "接受新密钥"))
-                        .color(egui::Color32::WHITE)).fill(ui.visuals().error_fg_color)).clicked();
-                    let cancel = ui.button(tr("Cancel", "取消")).clicked();
-                    (accept, cancel)
+                    let accept = crate::native_panel_style::danger_button(ui, tr("Accept New Key", "接受新密钥"), true);
+                    let cancel = ui.button(tr("Cancel", "取消"));
+                    if !accept.has_focus() && !cancel.has_focus() && !copy_focused { cancel.request_focus(); }
+                    (accept.clicked(), cancel.clicked())
                 }).inner
             });
             if modal.inner.1 || (modal.is_top_modal && prompt_escape) || modal.should_close() {
-                self.host_key_change = None;
+                self.host_key_changes.pop_front();
                 self.end_connection(&id, tr("Connection cancelled", "已取消连接").into());
             } else if modal.inner.0 {
                 match native_services::accept_host_key(change.host, change.port, change.public_key) {
                     Ok(()) => {
-                        self.host_key_change = None;
+                        self.host_key_changes.pop_front();
                         self.connect_session(&id);
                     }
                     Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("{}: {error}", tr("Could not accept host key", "无法接受主机密钥")) }),
@@ -2953,56 +3035,39 @@ impl eframe::App for NativeApp {
         let mut zmodem_decision = None;
         let mut zmodem_cancel = None;
         if let Some(offer) = self.zmodem_offer.front() {
-            egui::Window::new("Incoming ZMODEM file")
+            egui::Window::new(tr("Incoming ZMODEM File", "收到 ZMODEM 文件"))
                 .collapsible(false)
+                .resizable(false)
+                .default_width(420.0)
                 .show(&ctx, |ui| {
+                    ui.set_max_height(ctx.content_rect().height() * 0.72);
                     let session_name = self
                         .terminals
                         .get(&offer.id)
                         .map(|terminal| terminal.info.name.as_str())
                         .unwrap_or(&offer.id);
-                    ui.label(format!(
-                        "{} wants to send {} ({} bytes)",
-                        session_name, offer.name, offer.size
-                    ));
+                    egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.42).show(ui, |ui| {
+                        ui.strong(tr("File", "文件"));
+                        ui.add(egui::Label::new(&offer.name).wrap());
+                        ui.weak(if use_zh { format!("来源会话：{session_name}") } else { format!("Source session: {session_name}") });
+                        ui.label(if use_zh { format!("大小：{} 字节", offer.size) } else { format!("Size: {} bytes", offer.size) });
+                    });
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("Accept and save…").clicked() {
+                        if crate::native_panel_style::primary(ui, tr("Accept and Save…", "接受并保存…"), true).clicked() {
                             zmodem_decision = Some(true);
                         }
-                        if ui.button("Skip file").clicked() {
+                        if crate::native_panel_style::secondary_button(ui, tr("Skip File", "跳过此文件"), true).clicked() {
                             zmodem_decision = Some(false);
                         }
-                        if ui.button("Cancel transfer").clicked() {
-                            zmodem_cancel = Some(offer.id.clone());
-                        }
+                        ui.separator();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::native_panel_style::secondary_button(ui, tr("Cancel Transfer", "取消传输"), true).clicked() {
+                                zmodem_cancel = Some(offer.id.clone());
+                            }
+                        });
                     });
                 });
-        }
-        if let Some((id, (name, transferred, total))) = self
-            .zmodem_progress
-            .iter()
-            .next()
-            .map(|(id, progress)| (id.clone(), progress.clone()))
-        {
-            let mut cancel = false;
-            egui::Window::new("ZMODEM transfer")
-                .collapsible(false)
-                .show(&ctx, |ui| {
-                    let session_name = self
-                        .terminals
-                        .get(&id)
-                        .map(|terminal| terminal.info.name.as_str())
-                        .unwrap_or(&id);
-                    ui.label(format!(
-                        "{session_name}: {name} — {transferred} / {total} bytes"
-                    ));
-                    if ui.button("Cancel transfer").clicked() {
-                        cancel = true;
-                    }
-                });
-            if cancel {
-                self.cancel_zmodem(&id);
-            }
         }
         if let Some(accept) = zmodem_decision {
             self.resolve_zmodem_offer(accept);
@@ -3016,10 +3081,11 @@ impl eframe::App for NativeApp {
                 let modal_id = egui::Id::unique(("native-auth-prompt", &prompt.id));
                 let modal = egui::Modal::new(modal_id).show(&ctx, |ui| {
                     ui.set_width((ctx.content_rect().width() - 40.0).clamp(240.0, 460.0));
-                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.set_max_height(ctx.content_rect().height() * 0.86);
+                    let session_name = self.terminals.get(&prompt.session_id).map(|session| session.info.name.as_str()).unwrap_or(&prompt.session_id);
                     ui.heading(if prompt.name.trim().is_empty() { tr("Verification Required", "需要验证") } else { prompt.name.trim() });
-                    ui.label(if use_zh { format!("以 {} 身份登录 {}。", prompt.username, prompt.address) }
-                        else { format!("Signing in to {} as {}.", prompt.address, prompt.username) });
+                    ui.label(if use_zh { format!("会话 {session_name} 正在登录 {}（{}）。", prompt.username, prompt.address) }
+                        else { format!("Session {session_name} is signing in to {} as {}.", prompt.address, prompt.username) });
                     ui.separator();
                     egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.55).show(ui, |ui| {
                         if !prompt.instructions.trim().is_empty() { ui.label(prompt.instructions.trim()); }
@@ -3036,9 +3102,10 @@ impl eframe::App for NativeApp {
                     ui.weak(tr("EdgeTerm sends these answers for this login only and never stores them.", "回答仅用于此次登录，EdgeTerm 不会保存。"));
                     ui.separator();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let send = ui.button(tr("Continue", "继续")).clicked();
-                        let cancel = ui.button(tr("Cancel", "取消")).clicked();
-                        (send, cancel)
+                        let cancel = crate::native_panel_style::secondary_button(ui, tr("Cancel", "取消"), true);
+                        let send = crate::native_panel_style::primary(ui, tr("Continue", "继续"), true);
+                        if !cancel.has_focus() && !send.has_focus() { cancel.request_focus(); }
+                        (send.clicked(), cancel.clicked())
                     }).inner
                 });
                 let response = if modal.inner.1 || (modal.is_top_modal && prompt_escape) { Some(None) }
