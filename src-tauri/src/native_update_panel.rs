@@ -35,6 +35,7 @@ impl NativeUpdatePanel {
         let tr = |en, zh| if chinese { zh } else { en };
 
         egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
 
             if let Some(check) = check {
                 ui.label(format!("{}: {}", tr("Current version", "当前版本"), check.current_version));

@@ -33,6 +33,11 @@ use crate::remote_edit::RemoteEditEvent;
 use crate::session::{SessionCommand, SessionEvent};
 use crate::store::{Store, WindowGeometry};
 
+pub(crate) fn import_modal_width(content_width: f32) -> f32 {
+    (content_width - 40.0).clamp(1.0, 620.0)
+}
+
+
 #[path = "native_command.rs"]
 pub(crate) mod command;
 #[path = "native_completion.rs"]
@@ -2647,7 +2652,7 @@ impl eframe::App for NativeApp {
         if let Some(data) = &self.pending_app_import {
             let preview = native_services::preview_app_data_import(&self.state, data);
             let modal = egui::Modal::new(egui::Id::unique("native-app-import")).show(&ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 40.0).clamp(360.0, 620.0));
+                ui.set_width(import_modal_width(ctx.content_rect().width()));
                 ui.set_max_height(ctx.content_rect().height() * 0.86);
                 ui.heading(tr("Import EdgeTerm data", "导入 EdgeTerm 数据"));
                 ui.separator();

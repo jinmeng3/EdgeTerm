@@ -22,12 +22,14 @@ impl NativeSettingsPanel {
             .max_height((ui.ctx().content_rect().height() - 120.0).max(100.0))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                section_heading(ui, tr("Interface", "界面"));
                 setting_row(ui, tr("Panels", "面板"), tr("Filer, Session and Sender panels", "文件管理器、会话和命令发送器面板"), |ui| {
                     pixels(ui, &mut preferences.panel_font_size, 9..=18);
                 });
                 setting_row(ui, tr("Interface font", "界面字体"), tr("Menus, tabs, panels and dialogs", "菜单、标签页、面板和对话框"), |ui| {
                     font_row(ui, "panel-font", "", zh, &mut preferences.panel_font_family, 300.0);
                 });
+                section_heading(ui, tr("Terminal", "终端"));
                 setting_row(ui, tr("Terminal buffer", "终端缓冲区"), tr("Terminal output and its border", "终端输出及其边框"), |ui| {
                     pixels(ui, &mut preferences.buffer_font_size, 8..=32);
                 });
@@ -60,39 +62,76 @@ impl NativeSettingsPanel {
             }).inner.clicked();
             if primary { Some(SettingsAction::Save(preferences.clone())) }
             else if cancel { Some(SettingsAction::Cancel) }
-            else if reset { Some(SettingsAction::ResetToDefaults) }
-            else { None }
+            else if reset {
+                let defaults = NativePreferences::default();
+                preferences.panel_font_size = defaults.panel_font_size;
+                preferences.buffer_font_size = defaults.buffer_font_size;
+                preferences.panel_font_family = defaults.panel_font_family;
+                preferences.buffer_font_family = defaults.buffer_font_family;
+                preferences.buffer_cjk_font_family = defaults.buffer_cjk_font_family;
+                preferences.terminal_scrollback = defaults.terminal_scrollback;
+                preferences.cursor_style = defaults.cursor_style;
+                preferences.cursor_blink = defaults.cursor_blink;
+                None
+            } else { None }
         }).inner
     }
 }
 
 fn choice(ui: &mut Ui, id: &'static str, value: &mut String, options: &[(&str, &str)]) {
     let selected = options.iter().find(|(key, _)| *key == value).map_or(value.as_str(), |(_, label)| *label);
+    let width = ui.available_width().min(220.0).max(1.0);
     ComboBox::from_id_salt(id)
         .selected_text(selected)
-        .width(150.0)
+        .width(width)
         .show_ui(ui, |ui| {
-            for &(key, label) in options {
-                if ui.selectable_label(*value == key, label).clicked() {
-                    key.clone_into(value);
-                }
-            }
+            egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 48.0).clamp(80.0, 320.0))
+                .show(ui, |ui| {
+                    for &(key, label) in options {
+                        if ui.selectable_label(*value == key, label).clicked() {
+                            key.clone_into(value);
+                        }
+                    }
+                });
         });
 }
 
+fn section_heading(ui: &mut Ui, title: &str) {
+    ui.add_space(4.0);
+    ui.add(egui::Label::new(egui::RichText::new(title)
+        .strong().size(crate::native_panel_style::text_size(ui, 1.0))).selectable(false));
+    ui.add_space(8.0);
+}
+
 fn setting_row(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(150.0, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-            ui.set_min_width(150.0);
-            ui.add(egui::Label::new(egui::RichText::new(label).strong().size(crate::native_panel_style::text_size(ui, 0.0))).selectable(false));
-            if !hint.is_empty() {
-                ui.add(egui::Label::new(egui::RichText::new(hint).size(crate::native_panel_style::text_size(ui, -2.0)).weak()).wrap());
-            }
+    let available = ui.available_width();
+    let label_width = (available * 0.36).clamp(120.0, 190.0);
+    if available >= 500.0 {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(label_width, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(label).strong()
+                    .size(crate::native_panel_style::text_size(ui, 0.0))).selectable(false));
+                if !hint.is_empty() {
+                    ui.add(egui::Label::new(egui::RichText::new(hint)
+                        .size(crate::native_panel_style::text_size(ui, -2.0)).weak()).wrap());
+                }
+            });
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0),
+                egui::Layout::top_down(egui::Align::LEFT), add);
         });
-        ui.add_space(12.0);
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0),
-            egui::Layout::top_down(egui::Align::LEFT), add);
-    });
+    } else {
+        ui.vertical(|ui| {
+            ui.add(egui::Label::new(egui::RichText::new(label).strong()
+                .size(crate::native_panel_style::text_size(ui, 0.0))).selectable(false));
+            if !hint.is_empty() {
+                ui.add(egui::Label::new(egui::RichText::new(hint)
+                    .size(crate::native_panel_style::text_size(ui, -2.0)).weak()).wrap());
+            }
+            ui.add_space(4.0);
+            add(ui);
+        });
+    }
     ui.add_space(10.0);
 }
 
@@ -142,7 +181,7 @@ fn font_row(ui: &mut Ui, id: &'static str, label: &str, zh: bool, value: &mut St
         }
         ComboBox::from_id_salt(id)
             .selected_text(if value.is_empty() { system_default } else { value.as_str() })
-            .width(width)
+            .width(width.min(ui.available_width()).max(1.0))
             .show_ui(ui, |ui| {
                 let id = ui.scope_id().with("font-search");
                 let mut search = ui.data_mut(|data| data.get_temp::<String>(id).unwrap_or_default());

@@ -242,6 +242,10 @@ pub(crate) struct TmuxWorkspace {
     drag_remainder: Option<((u32, bool), f32)>,
 }
 
+fn tmux_text<'a>(ctx: &egui::Context, english: &'a str, chinese: &'a str) -> &'a str {
+    if crate::native_panel_style::is_chinese(ctx) { chinese } else { english }
+}
+
 impl TmuxWorkspace {
     pub(crate) fn ingest(&mut self, bytes: Vec<u8>) -> Vec<u8> {
         let mut stream = std::mem::take(&mut self.stream);
@@ -773,10 +777,12 @@ impl TmuxWorkspace {
         ui.horizontal(|ui| {
             ui.weak("tmux");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(self.connected, egui::Button::new("Detach")).clicked() {
+                let detach_hint = tmux_text(ui.ctx(), "Detach (programs keep running)", "分离（程序将继续运行）");
+                let close_hint = tmux_text(ui.ctx(), "Close Pane (terminates its program)", "关闭窗格（终止其中运行的程序）");
+                if ui.add_enabled(self.connected, egui::Button::new("Detach")).on_hover_text(detach_hint).clicked() {
                     self.detach();
                 }
-                if ui.add_enabled(ready, egui::Button::new("×")).on_hover_text("Close tmux Pane").clicked() {
+                if ui.add_enabled(ready, egui::Button::new("×")).on_hover_text(close_hint).clicked() {
                     self.close_pane();
                 }
                 if ui.add_enabled(ready, egui::Button::new("⊟")).on_hover_text("Split Down").clicked() {
@@ -819,6 +825,7 @@ impl TmuxWorkspace {
         let window = &self.windows[index];
         let grid = window.visible.grid;
         let rect = ui.available_rect_before_wrap();
+        let workspace_rect = rect;
         if rect.width() < 1.0 || rect.height() < 1.0 {
             return;
         }
@@ -849,7 +856,7 @@ impl TmuxWorkspace {
             pane.search.prepare(&mut pane.runtime);
             let rendered = pane.semantic.show(&mut child, &mut pane.runtime, &mut config, preferences.theme);
             if focused && id == window.active_pane {
-                pane.search.show(&child, pane.runtime.terminal_mut(), &rendered);
+                pane.search.show(&child, pane.runtime.terminal_mut(), &rendered, workspace_rect);
             }
             clipboard_output(&rendered.events);
             let response = rendered.response;
@@ -914,15 +921,24 @@ impl TmuxWorkspace {
         let id = ui.make_persistent_id("tmux-close-pane");
         let modal = egui::Modal::new(id).show(ui.ctx(), |ui| {
             ui.set_width(340.0);
-            ui.heading("Close tmux Pane");
-            ui.label(format!("Close pane %{pane}? The program running in it will be terminated. Use Detach to keep all programs running."));
+            let heading = tmux_text(ui.ctx(), "Close Pane", "关闭窗格");
+            let consequence = tmux_text(ui.ctx(), "Closing this pane terminates its program. Detach keeps all programs running.", "关闭此窗格会终止其中运行的程序。分离会让所有程序继续运行。");
+            ui.heading(heading);
+            ui.label(format!("{} %{pane}", tmux_text(ui.ctx(), "Close pane", "关闭窗格")));
+            ui.weak(consequence);
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let close = ui.button(egui::RichText::new("Close Pane").color(ui.visuals().error_fg_color));
-                let cancel = ui.button("Cancel");
-                if close.clicked() || ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                let close_label = tmux_text(ui.ctx(), "Close Pane", "关闭窗格");
+                let cancel_label = tmux_text(ui.ctx(), "Cancel", "取消");
+                let close = crate::native_panel_style::danger_button(ui, close_label, true);
+                let cancel = ui.button(cancel_label);
+                if !close.has_focus() && !cancel.has_focus() {
+                    cancel.request_focus();
+                }
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if close.clicked() || (close.has_focus() && enter) {
                     Some(true)
-                } else if cancel.clicked() {
+                } else if cancel.clicked() || (cancel.has_focus() && enter) {
                     Some(false)
                 } else {
                     None

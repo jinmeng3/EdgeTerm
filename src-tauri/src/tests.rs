@@ -2401,3 +2401,10 @@ Host db
         "db is saved as a plain session; its chain was left off"
     );
 }
+
+#[test]
+fn import_modal_width_respects_narrow_viewports() {
+    assert_eq!(crate::native_app::import_modal_width(320.0), 280.0);
+    assert_eq!(crate::native_app::import_modal_width(900.0), 620.0);
+    assert_eq!(crate::native_app::import_modal_width(20.0), 1.0);
+}
