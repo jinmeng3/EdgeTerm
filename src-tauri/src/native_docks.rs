@@ -297,7 +297,7 @@ impl NativeApp {
             changed = true;
         }
         if changed {
-            if let Err(error) = self.preferences.save() { self.notice = Some(format!("Could not save panel layout: {error}")); }
+            if let Err(error) = self.preferences.save() { self.notice = Some(crate::native_app::NativeNotice::failure(format!("Could not save panel layout: {error}"))); }
         }
         if let Some(action) = filer_action { self.apply_filer_action(action, frame, &ctx); }
         if let Some(action) = profile_action { self.apply_action(action); }

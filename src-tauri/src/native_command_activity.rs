@@ -37,6 +37,9 @@ impl CommandActivity {
         self.completion
     }
 
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.running.as_ref().and_then(|run| run.quiet_at)
+    }
     pub(crate) fn update(&mut self, now: Instant, active: bool) {
         if let Some(run) = &mut self.running {
             if run.quiet_at.is_some_and(|deadline| now >= deadline) {

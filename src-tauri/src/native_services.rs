@@ -157,15 +157,6 @@ fn merge_secrets(mut saved: SessionProfile, incoming: SessionProfile) -> Session
     saved
 }
 
-pub fn preserve_profile_secrets(
-    state: &AppState,
-    incoming: SessionProfile,
-) -> Result<SessionProfile> {
-    match state.store.get(&incoming.id)? {
-        Some(saved) => Ok(merge_secrets(saved, incoming)),
-        None => Ok(incoming),
-    }
-}
 pub fn export_app_data(
     state: &AppState,
     path: &str,

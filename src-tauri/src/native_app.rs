@@ -1,3 +1,6 @@
+const SESSION_EVENT_BUDGET: usize = 256;
+const SESSION_OUTPUT_BYTE_BUDGET: usize = 1024 * 1024;
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -194,6 +197,31 @@ enum Connection {
     Closed,
 }
 
+#[derive(Clone, Copy)]
+enum NoticeLevel {
+    Connection,
+    Success,
+    Failure,
+}
+
+pub(crate) struct NativeNotice {
+    level: NoticeLevel,
+    text: String,
+}
+impl NativeNotice {
+    pub(crate) fn connection(text: impl Into<String>) -> Self {
+        Self { level: NoticeLevel::Connection, text: text.into() }
+    }
+
+    pub(crate) fn success(text: impl Into<String>) -> Self {
+        Self { level: NoticeLevel::Success, text: text.into() }
+    }
+
+    pub(crate) fn failure(text: impl Into<String>) -> Self {
+        Self { level: NoticeLevel::Failure, text: text.into() }
+    }
+}
+
 struct OpenResult {
     id: String,
     result: crate::error::Result<OpenSessionOutcome>,
@@ -205,6 +233,8 @@ struct CwdQueryResult {
 }
 
 pub struct NativeApp {
+    ui_ctx: egui::Context,
+    event_source_cursor: usize,
     state: Arc<AppState>,
     runtime: tokio::runtime::Runtime,
     remote_edit_tx: tokio_mpsc::UnboundedSender<RemoteEditEvent>,
@@ -223,7 +253,7 @@ pub struct NativeApp {
     active_pane: String,
     pane_active: HashMap<String, String>,
     pane_tabs: HashMap<String, Vec<String>>,
-    notice: Option<String>,
+    notice: Option<NativeNotice>,
     host_key_change: Option<(String, crate::model::HostKeyChange)>,
     auth_prompts: VecDeque<(AuthPrompt, Vec<String>)>,
     preferences: NativePreferences,
@@ -330,6 +360,8 @@ impl NativeApp {
         let pane_active = HashMap::new();
         let saved_window_geometry = crate::store::startup_window();
         let mut app = Self {
+            ui_ctx: cc.egui_ctx.clone(),
+            event_source_cursor: 0,
             state,
             runtime,
             remote_edit_tx,
@@ -456,7 +488,7 @@ impl NativeApp {
     fn save_layout(&mut self) {
         self.preferences.layout = self.layout.clone();
         if let Err(error) = self.preferences.save() {
-            self.notice = Some(format!("Could not save pane layout: {error}"));
+            self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not save pane layout: {error}") });
         }
     }
 
@@ -589,22 +621,22 @@ impl NativeApp {
 
     fn open_profile(&mut self, profile_id: String) {
         let Some(profile) = self.profiles.iter().find(|p| p.id == profile_id).cloned() else {
-            self.notice = Some("Saved profile no longer exists".into());
+            self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: "Saved profile no longer exists".into() });
             return;
         };
         let profile_name = profile.name.clone();
         self.open_profile_by_data(profile, self.active_pane.clone());
-        self.notice = Some(format!("Connecting to {}…", profile_name));
+        self.notice = Some(NativeNotice { level: NoticeLevel::Connection, text: format!("Connecting to {}…", profile_name) });
     }
 
     fn apply_action(&mut self, action: NativeSessionAction) {
         if matches!(&action, NativeSessionAction::RefreshSerialPorts) {
             match crate::session::serial::list_ports() {
                 Ok(ports) => {
-                    self.notice = Some(format!("Found {} serial ports", ports.len()));
+                    self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: format!("Found {} serial ports", ports.len()) });
                     self.serial_ports = ports;
                 }
-                Err(error) => self.notice = Some(format!("Could not list serial ports: {error}")),
+                Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not list serial ports: {error}") }),
             }
             return;
         }
@@ -619,9 +651,9 @@ impl NativeApp {
                         let name = saved.name.clone();
                         self.refresh_profiles();
                         self.open_profile_by_data(saved, self.active_pane.clone());
-                        self.notice = Some(format!("Connecting to {name}…"));
+                        self.notice = Some(NativeNotice { level: NoticeLevel::Connection, text: format!("Connecting to {name}…") });
                     }
-                    Err(error) => self.notice = Some(format!("Profile operation failed: {error}")),
+                    Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Profile operation failed: {error}") }),
                 }
                 return;
             }
@@ -629,11 +661,8 @@ impl NativeApp {
                 self.open_profile_by_data(profile, self.active_pane.clone());
                 return;
             }
-            NativeSessionAction::Create(profile) => self.state.store.save(profile).map(|_| ()),
-            NativeSessionAction::Update(profile) => {
-                native_services::preserve_profile_secrets(&self.state, profile)
-                    .and_then(|profile| self.state.store.save(profile))
-                    .map(|_| ())
+            NativeSessionAction::Create(profile) | NativeSessionAction::Update(profile) => {
+                self.state.store.save(profile).map(|_| ())
             }
             NativeSessionAction::Delete { profile_id } => self.state.store.delete(&profile_id),
             NativeSessionAction::Duplicate { profile_id } => {
@@ -652,9 +681,9 @@ impl NativeApp {
         match result {
             Ok(()) => {
                 self.refresh_profiles();
-                self.notice = Some("Session data saved".into());
+                self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: "Session data saved".into() });
             }
-            Err(error) => self.notice = Some(format!("Profile operation failed: {error}")),
+            Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Profile operation failed: {error}") }),
         }
     }
 
@@ -674,8 +703,8 @@ impl NativeApp {
             NativeSenderAction::Delete { id } => self.state.store.delete_sender_command(&id),
         };
         match result {
-            Ok(()) => self.notice = Some("Sender action completed".into()),
-            Err(error) => self.notice = Some(format!("Sender action failed: {error}")),
+            Ok(()) => self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: "Sender action completed".into() }),
+            Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Sender action failed: {error}") }),
         }
     }
 
@@ -696,7 +725,7 @@ impl NativeApp {
         self.preferences.panels.sessions = true;
         self.profile_panel.start_new_ssh_profile();
         if let Err(error) = self.preferences.save() {
-            self.notice = Some(format!("Could not save panel layout: {error}"));
+            self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not save panel layout: {error}") });
         }
     }
 
@@ -741,7 +770,7 @@ impl NativeApp {
         if let Some((path, supports_remote_files)) = cwd {
             self.reveal_cwd(&id, path, supports_remote_files);
             if let Err(error) = self.preferences.save() {
-                self.notice = Some(format!("Could not save panel layout: {error}"));
+                self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not save panel layout: {error}") });
             }
         } else {
             let state = self.state.clone();
@@ -763,7 +792,7 @@ impl NativeApp {
         let settings = match serde_json::to_value(&self.preferences) {
             Ok(settings) => settings,
             Err(error) => {
-                self.notice = Some(format!("Could not serialize preferences: {error}"));
+                self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not serialize preferences: {error}") });
                 return;
             }
         };
@@ -778,12 +807,12 @@ impl NativeApp {
             exported_at,
         ) {
             Ok(summary) => {
-                self.notice = Some(format!(
+                self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: format!(
                     "Exported {} profiles, {} groups and {} Sender commands",
                     summary.profiles, summary.groups, summary.sender_commands
-                ));
+                ) });
             }
-            Err(error) => self.notice = Some(format!("Could not export data: {error}")),
+            Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not export data: {error}") }),
         }
     }
 
@@ -799,7 +828,7 @@ impl NativeApp {
                 self.pending_app_import = Some(data);
                 self.import_settings = false;
             }
-            Err(error) => self.notice = Some(format!("Could not read data file: {error}")),
+            Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not read data file: {error}") }),
         }
     }
     fn choose_ssh_config_import(&mut self) {
@@ -821,7 +850,7 @@ impl NativeApp {
                 let selected = vec![true; preview.entries.len()];
                 self.pending_ssh_import = Some((preview, selected, None));
             }
-            Err(error) => self.notice = Some(format!("Could not read SSH config: {error}")),
+            Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not read SSH config: {error}") }),
         }
     }
 
@@ -844,16 +873,16 @@ impl NativeApp {
             Ok(summary) => {
                 self.refresh_profiles();
                 let warning = summary.warnings.first().map(String::as_str).unwrap_or("");
-                self.notice = Some(format!(
+                self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: format!(
                     "Imported {} SSH profiles, updated {}, added {} jump hosts{}{}",
                     summary.added,
                     summary.updated,
                     summary.jump_hosts,
                     if warning.is_empty() { "" } else { ": " },
                     warning
-                ));
+                ) });
             }
-            Err(error) => self.notice = Some(format!("Could not import SSH config: {error}")),
+            Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not import SSH config: {error}") }),
         }
     }
 
@@ -879,12 +908,12 @@ impl NativeApp {
                     None if has_settings => "; settings skipped",
                     None => "; no settings included",
                 };
-                self.notice = Some(format!(
+                self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: format!(
                     "Imported {} profiles, {} groups and {} Sender commands{settings_note}",
                     summary.profiles, summary.groups, summary.sender_commands
-                ));
+                ) });
             }
-            Err(error) => self.notice = Some(format!("Could not import data: {error}")),
+            Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not import data: {error}") }),
         }
     }
 
@@ -903,8 +932,8 @@ impl NativeApp {
                 self.preferences = preferences;
                 self.preferences.layout = self.layout.clone();
                 match self.preferences.save() {
-                    Ok(()) => self.notice = Some("Settings saved".into()),
-                    Err(error) => self.notice = Some(format!("Could not save settings: {error}")),
+                    Ok(()) => self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: "Settings saved".into() }),
+                    Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not save settings: {error}") }),
                 }
             }
             SettingsAction::ResetToDefaults => {
@@ -912,8 +941,8 @@ impl NativeApp {
                 self.preferences = NativePreferences::default();
                 self.preferences.layout = layout;
                 match self.preferences.save() {
-                    Ok(()) => self.notice = Some("Settings reset".into()),
-                    Err(error) => self.notice = Some(format!("Could not save settings: {error}")),
+                    Ok(()) => self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: "Settings reset".into() }),
+                    Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not save settings: {error}") }),
                 }
             }
             SettingsAction::Cancel => return,
@@ -1212,11 +1241,11 @@ impl NativeApp {
 
     fn start_zmodem_send(&mut self, paths: Vec<PathBuf>) {
         let Some(id) = self.active.clone() else {
-            self.notice = Some("Open a session before sending files with ZMODEM".into());
+            self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: "Open a session before sending files with ZMODEM".into() });
             return;
         };
         if self.xmodem.contains_key(&id) || self.terminals.get(&id).is_some_and(|terminal| terminal.tmux.is_active()) {
-            self.notice = Some("ZMODEM is unavailable during XMODEM or tmux control mode".into());
+            self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: "ZMODEM is unavailable during XMODEM or tmux control mode".into() });
             return;
         }
         let actions = self.zmodem.entry(id.clone()).or_default().start_send(paths);
@@ -1267,15 +1296,15 @@ impl NativeApp {
                 NativeZmodemAction::Finished { files } => {
                     self.zmodem_progress.remove(id);
                     self.zmodem_timeout.remove(id);
-                    self.notice = Some(format!("ZMODEM transfer finished: {files} file(s)"));
+                    self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: format!("ZMODEM transfer finished: {files} file(s)") });
                 }
                 NativeZmodemAction::Aborted { files } => {
                     self.zmodem_progress.remove(id);
                     self.zmodem_timeout.remove(id);
-                    self.notice = Some(format!("ZMODEM transfer aborted after {files} file(s)"));
+                    self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("ZMODEM transfer aborted after {files} file(s)") });
                 }
                 NativeZmodemAction::Error(error) => {
-                    self.notice = Some(format!("ZMODEM error: {error}"));
+                    self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("ZMODEM error: {error}") });
                 }
             }
         }
@@ -1369,9 +1398,8 @@ impl NativeApp {
             terminal.runtime.terminal_mut().advance(message.as_bytes());
         }
         self.sync_filer_target();
-        self.notice = Some(status);
+        self.notice = Some(NativeNotice { level: if status.to_lowercase().contains("cancel") { NoticeLevel::Connection } else { NoticeLevel::Failure }, text: status });
     }
-
     fn request_close_sessions(&mut self, ids: Vec<String>) {
         let mut live = Vec::new();
         for id in ids {
@@ -1477,7 +1505,7 @@ impl NativeApp {
                     self.sync_filer_target();
                 }
             }
-            Err(error) => self.notice = Some(format!("Could not close session: {error}")),
+            Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not close session: {error}") }),
         }
     }
 
@@ -1587,7 +1615,7 @@ impl NativeApp {
         }
         if preferences_changed {
             if let Err(error) = self.preferences.save() {
-                self.notice = Some(format!("Could not save shortcuts: {error}"));
+                self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not save shortcuts: {error}") });
             }
         }
     }
@@ -1612,7 +1640,7 @@ impl NativeApp {
         }
     }
 
-    fn poll_messages(&mut self) {
+    fn poll_messages(&mut self, ctx: &egui::Context) {
         self.sync_filer_target();
         while let Ok(result) = self.cwd_rx.try_recv() {
             match result.result {
@@ -1623,12 +1651,12 @@ impl NativeApp {
                         .is_some_and(|session| session.info.supports_remote_files);
                     self.reveal_cwd(&result.id, path, supports_remote_files);
                     if let Err(error) = self.preferences.save() {
-                        self.notice = Some(format!("Could not save panel layout: {error}"));
+                        self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not save panel layout: {error}") });
                     }
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    self.notice = Some(format!("Could not query working directory: {error}"))
+                    self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not query working directory: {error}") })
                 }
             }
         }
@@ -1641,7 +1669,7 @@ impl NativeApp {
                         terminal.info = info;
                         terminal.connection = Connection::Connected;
                         terminal.status = "Connected".into();
-                        self.notice = Some("Connected".into());
+                        self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: "Connected".into() });
                     } else {
                         let _ = native_services::close_session_native(&self.state, &opened.id);
                     }
@@ -1679,7 +1707,7 @@ impl NativeApp {
                         .unwrap_or_default();
                     self.zmodem_timeout.remove(&result.id);
                     self.apply_zmodem_actions(&result.id, actions);
-                    self.notice = Some(format!("ZMODEM wire write failed: {error}"));
+                    self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("ZMODEM wire write failed: {error}") });
                 }
             }
         }
@@ -1716,17 +1744,28 @@ impl NativeApp {
                 }
             }
         }
-        let event_sources: Vec<_> = self.terminals.iter()
+        let mut event_sources: Vec<_> = self.terminals.iter()
             .filter(|(_, terminal)| terminal.events.as_ref().is_some_and(|events| !events.is_empty()))
             .map(|(id, _)| id.clone())
             .collect();
-        for source in event_sources {
-            for _ in 0..256 {
+        if !event_sources.is_empty() {
+            let start = self.event_source_cursor % event_sources.len();
+            event_sources.rotate_left(start);
+            self.event_source_cursor = self.event_source_cursor.wrapping_add(1) % event_sources.len();
+        }
+        let mut processed_events = 0;
+        let mut processed_output_bytes = 0;
+        'sources: for source in event_sources {
+            while processed_events < SESSION_EVENT_BUDGET
+                && processed_output_bytes < SESSION_OUTPUT_BYTE_BUDGET
+            {
                 let Some(event) = self.terminals.get_mut(&source).and_then(|terminal| terminal.events.as_mut())
                     .and_then(|events| events.try_recv().ok())
                 else { break; };
+                processed_events += 1;
             match event {
                 SessionEvent::Output { id, data } => {
+                    processed_output_bytes = processed_output_bytes.saturating_add(data.len());
                     if !self.terminals.get(&id).is_some_and(|terminal| terminal.connection != Connection::Closed) { continue; }
                     if let Some(transfer) = self.xmodem.get_mut(&id).filter(|transfer| transfer.accepts_input()) {
                         let actions = transfer.protocol.ingest(&data);
@@ -1759,7 +1798,15 @@ impl NativeApp {
                     self.auth_prompts.push_back((prompt, answers));
                 }
             }
+                if processed_events >= SESSION_EVENT_BUDGET
+                    || processed_output_bytes >= SESSION_OUTPUT_BYTE_BUDGET
+                {
+                    break 'sources;
+                }
             }
+        }
+        if self.terminals.values().any(|terminal| terminal.events.as_ref().is_some_and(|events| !events.is_empty())) {
+            ctx.request_repaint();
         }
         while let Ok(event) = self.remote_edit_rx.try_recv() {
             self.handle_filer_edit_event(event);
@@ -1774,7 +1821,7 @@ impl NativeApp {
             }
             for bytes in terminal.tmux.take_writes() {
                 if let Err(error) = self.state.sessions.send(id, SessionCommand::Write(bytes)) {
-                    self.notice = Some(format!("tmux input failed: {error}"));
+                    self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("tmux input failed: {error}") });
                 }
             }
             let active = self.active.as_deref() == Some(id.as_str());
@@ -1783,7 +1830,7 @@ impl NativeApp {
                     || terminal.tmux.is_active() || terminal.connection != Connection::Connected { continue; }
                 let text = String::from_utf8_lossy(&bytes);
                 if let Err(error) = self.state.sessions.write_text(id, &text) {
-                    self.notice = Some(format!("Input failed: {error}"));
+                    self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Input failed: {error}") });
                 } else if active {
                     terminal.activity.note_input(terminal.runtime.terminal(), &text);
                 }
@@ -1794,10 +1841,10 @@ impl NativeApp {
                 Ok(path) => {
                     self.reveal_cwd(&id, path, remote);
                     if let Err(error) = self.preferences.save() {
-                        self.notice = Some(format!("Could not save panel layout: {error}"));
+                        self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not save panel layout: {error}") });
                     }
                 }
-                Err(error) => self.notice = Some(error),
+                Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: error.to_string() }),
             }
         }
         let now = Instant::now();
@@ -1891,7 +1938,7 @@ impl NativeApp {
                     self.update_operation = UpdateOperation::Idle;
                     self.update_error = None;
                     if !check.update_available {
-                        self.notice = Some("EdgeTerm is up to date".into());
+                        self.notice = Some(NativeNotice { level: NoticeLevel::Success, text: "EdgeTerm is up to date".into() });
                     }
                     self.update_check = Some(check);
                 }
@@ -1963,9 +2010,13 @@ impl NativeApp {
         if !confirm_clicked { return; }
         match dialog {
             MenuDialog::ClearHistory => {
-                self.notice = Some(match self.state.store.clear_command_history() {
-                    Ok(()) => tr("Command history cleared", "命令历史已清除").to_owned(),
-                    Err(error) => format!("{}: {error}", tr("Could not clear command history", "无法清除命令历史")),
+                let result = self.state.store.clear_command_history();
+                self.notice = Some(NativeNotice {
+                    level: if result.is_ok() { NoticeLevel::Success } else { NoticeLevel::Failure },
+                    text: match result {
+                        Ok(()) => tr("Command history cleared", "命令历史已清除").to_owned(),
+                        Err(error) => format!("{}: {error}", tr("Could not clear command history", "无法清除命令历史")),
+                    },
                 });
             }
             MenuDialog::RestoreDefaults => self.apply_settings_action(SettingsAction::ResetToDefaults, ctx),
@@ -2072,7 +2123,7 @@ impl eframe::App for NativeApp {
         if !ui.input(|input| input.pointer.primary_down()) {
             self.filer_jobs.cancel_stage(self.filer_target.as_deref().unwrap_or_default());
         }
-        self.poll_messages();
+        self.poll_messages(ui.ctx());
         let ctx = ui.ctx().clone();
         self.update_command_activity();
         let use_zh = self.preferences.language.starts_with("zh");
@@ -2476,7 +2527,7 @@ impl eframe::App for NativeApp {
             Some(3) => self.choose_ssh_config_import(),
             Some(4) => {
                 if self.active.is_none() {
-                    self.notice = Some("Open a session before sending files with ZMODEM".into());
+                    self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: "Open a session before sending files with ZMODEM".into() });
                 } else if let Some(paths) = rfd::FileDialog::new().pick_files() {
                     self.start_zmodem_send(paths);
                 }
@@ -2518,7 +2569,7 @@ impl eframe::App for NativeApp {
         if find_terminal || find_next_match { self.search_active_terminal(find_next_match); }
         if preferences_changed {
             if let Err(error) = self.preferences.save() {
-                self.notice = Some(format!("Could not save preferences: {error}"));
+                self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not save preferences: {error}") });
             }
         }
         let ssh_groups: Vec<_> = self
@@ -2622,17 +2673,35 @@ impl eframe::App for NativeApp {
                 self.import_settings = false;
             }
         }
-        if self.notice.is_some() {
-            egui::Panel::bottom("native-status").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(notice) = &self.notice {
-                        ui.label(notice);
-                        if ui.small_button("×").on_hover_text(tr("Dismiss", "关闭提示")).clicked() {
-                            self.notice = None;
-                        }
-                    }
+        if let Some(notice) = &self.notice {
+            let (icon, title, color) = match notice.level {
+                NoticeLevel::Connection => ("↻", tr("Connection", "连接"), colors.accent),
+                NoticeLevel::Success => ("✓", tr("Success", "成功"), egui::Color32::from_rgb(46, 160, 67)),
+                NoticeLevel::Failure => ("!", tr("Failed", "失败"), ui.visuals().error_fg_color),
+            };
+            let mut dismiss = false;
+            egui::Area::new(egui::Id::unique("native-notice-overlay"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(colors.panel)
+                        .stroke(egui::Stroke::new(1.0, color))
+                        .show(ui, |ui| {
+                            ui.set_max_width(420.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(icon).color(color).size(18.0).strong());
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(title).color(color).strong());
+                                    ui.label(&notice.text);
+                                });
+                                if ui.small_button("×").on_hover_text(tr("Dismiss", "关闭提示")).clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
                 });
-            });
+            if dismiss { self.notice = None; }
         }
 
         self.sync_filer_target();
@@ -2845,7 +2914,7 @@ impl eframe::App for NativeApp {
                         self.host_key_change = None;
                         self.connect_session(&id);
                     }
-                    Err(error) => self.notice = Some(format!("{}: {error}", tr("Could not accept host key", "无法接受主机密钥"))),
+                    Err(error) => self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("{}: {error}", tr("Could not accept host key", "无法接受主机密钥")) }),
                 }
             }
         }
@@ -2946,7 +3015,7 @@ impl eframe::App for NativeApp {
                 if let Some(responses) = response {
                     ctx.data_mut(|data| data.remove::<bool>(modal_id));
                     if let Err(error) = self.state.auth_prompts.answer(&prompt.id, responses) {
-                        self.notice = Some(format!("{}: {error}", tr("Could not answer authentication prompt", "无法响应身份验证提示")));
+                        self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("{}: {error}", tr("Could not answer authentication prompt", "无法响应身份验证提示")) });
                     }
                     self.auth_prompts.pop_front();
                 }
@@ -2980,7 +3049,20 @@ impl eframe::App for NativeApp {
         self.show_close_prompt(&ctx, use_zh, close_enter, close_escape);
         self.save_window_geometry(&ctx);
         titlebar::resize_edges(&ctx);
-        ctx.request_repaint_after(Duration::from_millis(50));
+        let now = Instant::now();
+        let next_deadline = self.remote_drag_sources.values()
+            .filter_map(|source| source.expires_at)
+            .chain(self.zmodem_timeout.iter().filter_map(|(id, deadline)| {
+                (!self.zmodem_offer.iter().any(|offer| offer.id == *id)).then_some(*deadline)
+            }))
+            .chain(self.terminals.values().filter_map(|terminal| terminal.activity.next_deadline()))
+            .chain(self.window_geometry_changed_at.map(|changed| changed + Duration::from_millis(500)))
+            .min();
+        let repaint_after = next_deadline
+            .map(|deadline| deadline.saturating_duration_since(now).max(Duration::from_millis(1)))
+            .unwrap_or(IDLE_POLL_INTERVAL)
+            .min(IDLE_POLL_INTERVAL);
+        ctx.request_repaint_after(repaint_after);
     }
 }
 
@@ -3032,7 +3114,7 @@ impl NativeApp {
                         self.window_geometry_pending_since = None;
                     }
                     Err(error) => {
-                        self.notice = Some(format!("Could not save window size: {error}"))
+                        self.notice = Some(NativeNotice { level: NoticeLevel::Failure, text: format!("Could not save window size: {error}") })
                     }
                 }
             }
@@ -3089,7 +3171,7 @@ impl NativeApp {
         terminal.decoder = (encoding != encoding_rs::UTF_8).then(|| encoding.new_decoder_without_bom_handling());
         terminal.activity = command::CommandActivity::default();
         terminal.tmux.reset();
-        let (events, receiver) = tokio_mpsc::unbounded_channel();
+        let (events, receiver) = crate::session::SessionEventSender::channel(self.ui_ctx.clone());
         terminal.events = Some(receiver);
         if let Some(files) = &mut terminal.files { **files = ftp_workspace::FtpWorkspace::default(); }
         let id = id.to_owned();

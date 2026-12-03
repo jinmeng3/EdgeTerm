@@ -96,7 +96,7 @@ impl NativeApp {
                                             if let Err(error) = self.state.sessions.send(
                                                 &id, crate::session::SessionCommand::Resize { cols: grid_size.0, rows: grid_size.1 },
                                             ) {
-                                                self.notice = Some(format!("Could not resize terminal: {error}"));
+                                                self.notice = Some(crate::native_app::NativeNotice::failure(format!("Could not resize terminal: {error}")));
                                             }
                                         }
                                     }

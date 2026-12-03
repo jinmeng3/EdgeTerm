@@ -80,7 +80,7 @@ impl NativeApp {
         let protocol = match protocol {
             Ok(protocol) => protocol,
             Err(error) => {
-                self.notice = Some(format!("Could not start XMODEM: {error}"));
+                self.notice = Some(crate::native_app::NativeNotice::failure(format!("Could not start XMODEM: {error}")));
                 return;
             }
         };
@@ -115,14 +115,14 @@ impl NativeApp {
                 Ok(()) => {
                     if let Some(result) = transfer.result.take() {
                         self.notice = Some(match result {
-                            Ok(bytes) => format!("XMODEM transfer finished: {bytes} bytes"),
-                            Err(error) => format!("XMODEM: {error}"),
+                            Ok(bytes) => crate::native_app::NativeNotice::success(format!("XMODEM transfer finished: {bytes} bytes")),
+                            Err(error) => crate::native_app::NativeNotice::failure(format!("XMODEM: {error}")),
                         });
                     }
                 }
                 Err(error) => {
                     transfer.protocol.abandon(io::Error::other(error.to_string()));
-                    self.notice = Some(format!("XMODEM write failed: {error}"));
+                    self.notice = Some(crate::native_app::NativeNotice::failure(format!("XMODEM write failed: {error}")));
                 }
             }
         }

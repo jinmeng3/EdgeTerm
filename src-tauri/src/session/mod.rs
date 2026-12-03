@@ -37,7 +37,26 @@ pub enum SessionEvent {
     AuthPrompt(AuthPrompt),
 }
 
-pub type SessionEventSender = mpsc::UnboundedSender<SessionEvent>;
+#[derive(Clone)]
+pub struct SessionEventSender {
+    sender: mpsc::UnboundedSender<SessionEvent>,
+    repaint: eframe::egui::Context,
+}
+
+impl SessionEventSender {
+    pub fn channel(repaint: eframe::egui::Context) -> (Self, mpsc::UnboundedReceiver<SessionEvent>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Self { sender, repaint }, receiver)
+    }
+
+    pub fn send(&self, event: SessionEvent) -> std::result::Result<(), mpsc::error::SendError<SessionEvent>> {
+        let result = self.sender.send(event);
+        if result.is_ok() {
+            self.repaint.request_repaint();
+        }
+        result
+    }
+}
 pub type TransferProgressSender = mpsc::UnboundedSender<TransferProgress>;
 pub enum SftpRequest {
     Home,

@@ -113,7 +113,7 @@ impl NativeApp {
             self.sender_runs.insert(id, SenderRun { next: 0, remaining: units.len() * usize::from(repeat),
                 units: Arc::clone(&units), ending, target, wait: None });
         }
-        if skipped > 0 { self.notice = Some(format!("Sender skipped {skipped} unavailable or busy sessions")); }
+        if skipped > 0 { self.notice = Some(crate::native_app::NativeNotice::failure(format!("Sender skipped {skipped} unavailable or busy sessions"))); }
     }
 
     pub(super) fn poll_sender_runs(&mut self, ctx: &egui::Context) {
@@ -128,7 +128,7 @@ impl NativeApp {
                 SenderTarget::Shell => None,
             };
             let Some(activity) = activity else {
-                self.notice = Some("Sender stopped because the target terminal changed or closed".into());
+                self.notice = Some(crate::native_app::NativeNotice::connection("Sender stopped because the target terminal changed or closed"));
                 return false;
             };
             if let Some((deadline, completion)) = job.wait {
@@ -143,7 +143,7 @@ impl NativeApp {
             payload.push_str(command);
             payload.push_str(job.ending);
             if let Err(error) = self.send_terminal_input(id, job.target, &payload) {
-                self.notice = Some(format!("Sender action failed: {error}"));
+                self.notice = Some(crate::native_app::NativeNotice::failure(format!("Sender action failed: {error}")));
                 return false;
             }
             let session = self.terminals.get_mut(id).unwrap();
@@ -160,7 +160,7 @@ impl NativeApp {
                 }
             };
             if let Err(error) = self.state.store.record_command(command, &host) {
-                self.notice = Some(format!("Could not record command history: {error}"));
+                self.notice = Some(crate::native_app::NativeNotice::failure(format!("Could not record command history: {error}")));
             }
             job.remaining -= 1;
             if job.remaining == 0 { return false; }
