@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::model::{DirListing, FileEntry};
-use crate::native_panel_style::{self as chrome, Icon, ROW_HEIGHT};
+use crate::native_panel_style::{self as chrome, Icon};
 
 /// The Filer only spends width on the SIZE column when the panel is this wide.
 const SIZE_COLUMN_MIN_WIDTH: f32 = 300.0;
@@ -216,6 +216,13 @@ pub struct NativeFilerPanel {
     source_label: Option<String>,
     path: String,
     path_draft: String,
+    entries_cache: Vec<(usize, String)>,
+    cache_listing: usize,
+    cache_listing_len: usize,
+    cache_filter: String,
+    cache_sort: FilerSort,
+    cache_descending: bool,
+    cache_sizes: Vec<Option<u64>>,
 }
 
 pub(super) struct CachedDirectorySize {
@@ -291,22 +298,41 @@ impl NativeFilerPanel {
             else { Some(entry.size) }
         };
         let query = self.filter.to_lowercase();
-        let mut entries: Vec<_> = listing.into_iter().flat_map(|listing| &listing.entries)
-            .filter_map(|entry| {
+        let listing_entries = listing.map_or(&[][..], |listing| listing.entries.as_slice());
+        let listing_id = listing_entries.as_ptr() as usize;
+        let current_sizes = if self.sort == FilerSort::Size {
+            listing_entries.iter().map(|entry| size(entry)).collect::<Vec<_>>()
+        } else { Vec::new() };
+        if self.cache_listing != listing_id || self.cache_listing_len != listing_entries.len()
+            || self.cache_filter != self.filter || self.cache_sort != self.sort
+            || self.cache_descending != self.descending || self.cache_sizes != current_sizes {
+            self.cache_listing = listing_id;
+            self.cache_listing_len = listing_entries.len();
+            self.cache_filter.clone_from(&self.filter);
+            self.cache_sort = self.sort;
+            self.cache_descending = self.descending;
+            self.cache_sizes.clone_from(&current_sizes);
+            self.entries_cache.clear();
+            self.entries_cache.extend(listing_entries.iter().enumerate().filter_map(|(index, entry)| {
                 let name = entry.name.to_lowercase();
-                name.contains(&query).then_some((entry, name))
-            }).collect();
+                name.contains(&query).then_some((index, name))
+            }));
+            self.entries_cache.sort_unstable_by(|(left_index, left_name), (right_index, right_name)| {
+                let left = &listing_entries[*left_index];
+                let right = &listing_entries[*right_index];
+                right.is_dir.cmp(&left.is_dir).then_with(|| {
+                    let names = || natural_cmp(left_name, right_name).then_with(|| left.name.cmp(&right.name));
+                    match self.sort {
+                        FilerSort::Name => direction(names(), self.descending),
+                        FilerSort::Size => optional_cmp(size(left), size(right), self.descending).then_with(names),
+                        FilerSort::Modified => optional_cmp(left.modified, right.modified, self.descending).then_with(names),
+                    }
+                })
+            });
+        }
+        let entries: Vec<_> = self.entries_cache.iter().map(|(index, name)| (&listing_entries[*index], name.as_str())).collect();
         let show_size = directory_sizes.is_some() && entries.iter().any(|(entry, _)| entry.is_dir && size(entry).is_some());
-        entries.sort_unstable_by(|(left, left_name), (right, right_name)| {
-            right.is_dir.cmp(&left.is_dir).then_with(|| {
-                let names = || natural_cmp(left_name, right_name).then_with(|| left.name.cmp(&right.name));
-                match self.sort {
-                    FilerSort::Name => direction(names(), self.descending),
-                    FilerSort::Size => optional_cmp(size(left), size(right), self.descending).then_with(names),
-                    FilerSort::Modified => optional_cmp(left.modified, right.modified, self.descending).then_with(names),
-                }
-            })
-        });
+        let row_height = filer_row_height(ui);
         let (first, selected) = {
             let picked = chosen(&entries, &self.selection);
             let first = picked.first().copied();
@@ -322,52 +348,53 @@ impl NativeFilerPanel {
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
                 ui.add_space(4.0);
-                if chrome::action(ui, Icon::NewFile, t("New file"), writable).clicked() {
-                    name_dialog = Some(new_name_dialog(NameDialogKind::CreateFile, None));
+                let narrow = ui.available_width() < 9.0 * 27.0 + 8.0;
+                if !narrow || ui.available_width() >= 2.0 * 27.0 + 8.0 {
+                    if chrome::action(ui, Icon::NewFile, t("New file"), writable).clicked() { name_dialog = Some(new_name_dialog(NameDialogKind::CreateFile, None)); }
+                    if chrome::action(ui, Icon::NewFolder, t("New folder"), writable).clicked() { name_dialog = Some(new_name_dialog(NameDialogKind::CreateFolder, None)); }
                 }
-                if chrome::action(ui, Icon::NewFolder, t("New folder"), writable).clicked() {
-                    name_dialog = Some(new_name_dialog(NameDialogKind::CreateFolder, None));
-                }
-                if chrome::action(ui, Icon::Upload, t("Upload files or folders"), writable).clicked() {
-                    action = Some(NativeFilerAction::Upload { directory: current_path.to_owned() });
-                }
-                if chrome::action(ui, Icon::Download, t("Download file or folder"), first.is_some() && !busy).clicked() {
-                    action = Some(NativeFilerAction::Download(chosen(&entries, &self.selection).into_iter().cloned().collect()));
-                }
-                if chrome::action(ui, Icon::Refresh, t("Refresh"), !busy).clicked() {
-                    action = Some(NativeFilerAction::Refresh);
-                }
-                let sort = chrome::action(ui, Icon::Sort, t("Sort files"), true);
-                egui::Popup::from_toggle_button_response(&sort).show(|ui| {
-                    ui.set_min_width(208.0);
-                    ui.weak(t("Sort by"));
-                    for (key, label) in [(FilerSort::Name, t("Name")), (FilerSort::Size, t("Size")), (FilerSort::Modified, t("Modified"))] {
-                        if crate::native_titlebar::menu_radio(ui, self.sort == key, label).clicked() {
-                            self.set_sort(key);
-                            ui.close();
+                if !narrow {
+                    if chrome::action(ui, Icon::Upload, t("Upload files or folders"), writable).clicked() { action = Some(NativeFilerAction::Upload { directory: current_path.to_owned() }); }
+                    if chrome::action(ui, Icon::Download, t("Download file or folder"), first.is_some() && !busy).clicked() { action = Some(NativeFilerAction::Download(chosen(&entries, &self.selection).into_iter().cloned().collect())); }
+                    if chrome::action(ui, Icon::Refresh, t("Refresh"), !busy).clicked() { action = Some(NativeFilerAction::Refresh); }
+                    let sort = chrome::action(ui, Icon::Sort, t("Sort files"), true);
+                    egui::Popup::from_toggle_button_response(&sort).show(|ui| {
+                        let mut next_sort = None;
+                        let mut next_direction = None;
+                        sort_menu(ui, self.sort, self.descending, |key| t(key).to_owned(),
+                            |key| next_sort = Some(key), |descending| next_direction = Some(descending));
+                        if let Some(key) = next_sort {
+                            self.descending = if self.sort == key { !self.descending } else { key != FilerSort::Name };
+                            self.sort = key;
                         }
-                    }
-                    ui.separator();
-                    for (descending, label) in [(false, t("Ascending")), (true, t("Descending"))] {
-                        if crate::native_titlebar::menu_radio(ui, self.descending == descending, label).clicked() {
-                            self.descending = descending;
-                            ui.close();
+                        if let Some(descending) = next_direction { self.descending = descending; }
+                    });
+                    if chrome::action(ui, Icon::Trash, t("Delete"), selected.is_some() && writable).clicked() { action = selected.map(|entry| NativeFilerAction::Remove { path: entry.path.clone() }); }
+                    if chrome::action(ui, Icon::Search, t("Filter files"), listing.is_some()).clicked() { self.show_filter = !self.show_filter; if !self.show_filter { self.filter.clear(); } }
+                } else {
+                    let overflow = chrome::quick_button(ui, t("More"), false, true);
+                    egui::Popup::from_toggle_button_response(&overflow).show(|ui| {
+                        ui.set_min_width(208.0);
+                        if menu_action_icon(ui, t("Upload files or folders"), writable, Icon::Upload) { action = Some(NativeFilerAction::Upload { directory: current_path.to_owned() }); }
+                        if menu_action_icon(ui, t("Download file or folder"), first.is_some() && !busy, Icon::Download) { action = Some(NativeFilerAction::Download(chosen(&entries, &self.selection).into_iter().cloned().collect())); }
+                        if menu_action_icon(ui, t("Refresh"), !busy, Icon::Refresh) { action = Some(NativeFilerAction::Refresh); }
+                        let mut next_sort = None;
+                        let mut next_direction = None;
+                        sort_menu(ui, self.sort, self.descending, |key| t(key).to_owned(),
+                            |key| next_sort = Some(key), |descending| next_direction = Some(descending));
+                        if let Some(key) = next_sort {
+                            self.descending = if self.sort == key { !self.descending } else { key != FilerSort::Name };
+                            self.sort = key;
                         }
-                    }
-                });
-                if chrome::action(ui, Icon::Trash, t("Delete"), selected.is_some() && writable).clicked() {
-                    action = selected.map(|entry| NativeFilerAction::Remove { path: entry.path.clone() });
-                }
-                if chrome::action(ui, Icon::Search, t("Filter files"), listing.is_some()).clicked() {
-                    self.show_filter = !self.show_filter;
-                    if !self.show_filter {
-                        self.filter.clear();
-                    }
+                        if let Some(descending) = next_direction { self.descending = descending; }
+                        if menu_action_icon(ui, t("Delete"), selected.is_some() && writable, Icon::Trash) { action = selected.map(|entry| NativeFilerAction::Remove { path: entry.path.clone() }); }
+                        if menu_action_icon(ui, t("Filter files"), listing.is_some(), Icon::Search) { self.show_filter = !self.show_filter; if !self.show_filter { self.filter.clear(); } }
+                    });
                 }
             });
             ui.separator();
             ui.add_space(3.0);
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ROW_HEIGHT + 10.0),
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), row_height + 10.0),
                 egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 ui.add_space(4.0);
@@ -386,7 +413,7 @@ impl NativeFilerPanel {
                     .align(egui::Align2::LEFT_CENTER)
                     .frame(egui::Frame::NONE.fill(visuals.extreme_bg_color).corner_radius(5)
                         .inner_margin(egui::Margin::symmetric(6, 0)))
-                    .desired_width(width).min_size(egui::vec2(width, ROW_HEIGHT)));
+                    .desired_width(width).min_size(egui::vec2(width, row_height)));
                 let border = if field.has_focus() { ui.visuals().selection.stroke.color }
                     else if field.hovered() { ui.visuals().widgets.inactive.bg_stroke.color }
                     else { egui::Color32::TRANSPARENT };
@@ -411,7 +438,7 @@ impl NativeFilerPanel {
             if self.show_filter {
                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(t("Filter files")).desired_width(f32::INFINITY));
             }
-            self.draw_columns(ui, show_size);
+            Self::draw_columns(ui, show_size && ui.available_width() >= SIZE_COLUMN_MIN_WIDTH, row_height, &mut self.sort, &mut self.descending);
             ui.separator();
             if let Some(error) = error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -426,8 +453,8 @@ impl NativeFilerPanel {
             let list_id = ui.make_persistent_id("native-filer-list-focus");
             egui::ScrollArea::vertical().id_salt("native-filer-entries")
                 .max_height(list_height).auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_min_height(list_height);
+                .show_rows(ui, row_height, entries.len(), |ui, visible| {
+
                     let background = ui.interact(ui.max_rect(), list_id, egui::Sense::click());
                     background.context_menu(|ui| {
                         ui.set_min_width(208.0);
@@ -435,7 +462,10 @@ impl NativeFilerPanel {
                         let mut next_direction = None;
                         sort_menu(ui, self.sort, self.descending, |key| t(key).to_owned(),
                             |key| next_sort = Some(key), |descending| next_direction = Some(descending));
-                        if let Some(key) = next_sort { self.set_sort(key); }
+                        if let Some(key) = next_sort {
+                            self.descending = if self.sort == key { !self.descending } else { key != FilerSort::Name };
+                            self.sort = key;
+                        }
                         if let Some(descending) = next_direction { self.descending = descending; }
                         ui.separator();
                         if menu_action(ui, t("New File…"), writable) {
@@ -467,6 +497,7 @@ impl NativeFilerPanel {
                                 else { t("No files match the filter") });
                         }
                         let focused = ui.memory(|mem| mem.has_focus(list_id));
+                        let mut reveal_index = None;
                         let mut reveal_selection = false;
                         if focused && !busy && !entries.is_empty() {
                             let current = entries.iter().position(|(entry, _)| self.active_path.as_deref() == Some(&entry.path));
@@ -480,13 +511,14 @@ impl NativeFilerPanel {
                             });
                             let typed = self.typeahead.select(ui, anchor, entries.iter().map(|(entry, _)| entry.name.as_str()));
                             if let Some(index) = next.or(typed) {
-                                self.select(&entries, index, false, ui.input(|i| next.is_some() && i.modifiers.shift));
+                                Self::select(&mut self.selection, &mut self.anchor, &mut self.active_path, &entries, index, false, ui.input(|i| next.is_some() && i.modifiers.shift));
                                 reveal_selection = true;
+                                reveal_index = Some(index);
                             } else if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
                                 self.selection = entries.iter().map(|(entry, _)| entry.path.clone()).collect();
                             } else if let Some(index) = current {
                                 let entry = entries[index].0;
-                                if ui.input(|i| i.key_pressed(egui::Key::Space)) { self.select(&entries, index, true, false); }
+                                if ui.input(|i| i.key_pressed(egui::Key::Space)) { Self::select(&mut self.selection, &mut self.anchor, &mut self.active_path, &entries, index, true, false); }
                                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) { action = Some(open_entry(entry)); }
                                 if writable && selected.is_some_and(|picked| picked.path == entry.path) {
                                     if ui.input(|i| i.key_pressed(egui::Key::F2)) { name_dialog = Some(new_name_dialog(NameDialogKind::Rename, Some(entry))); }
@@ -494,18 +526,24 @@ impl NativeFilerPanel {
                                 }
                             }
                         }
-                        for (index, (entry, _)) in entries.iter().enumerate() {
+                        if let Some(index) = reveal_index.filter(|index| !visible.contains(index)) {
+                            let step = row_height + ui.spacing().item_spacing.y;
+                            let y = ui.max_rect().top() + (index as f32 - visible.start as f32) * step;
+                            ui.scroll_to_rect(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y..=y + row_height), None);
+                        }
+                        for index in visible {
+                            let (entry, _) = &entries[index];
                             let selected = self.selection.contains(&entry.path);
-                            let row = draw_entry(ui, entry, selected, busy, show_size, size(entry));
+                            let row = draw_entry(ui, entry, selected, busy, show_size && ui.max_rect().width() >= SIZE_COLUMN_MIN_WIDTH, size(entry), row_height);
                             if reveal_selection && self.active_path.as_deref() == Some(&entry.path) { row.scroll_to_me(None); }
                             let modifiers = ui.input(|i| i.modifiers);
                             if row.clicked() && !(cfg!(target_os = "macos") && modifiers.ctrl) {
                                 ui.memory_mut(|mem| mem.request_focus(list_id));
-                                self.select(&entries, index, modifiers.command, modifiers.shift);
+                                Self::select(&mut self.selection, &mut self.anchor, &mut self.active_path, &entries, index, modifiers.command, modifiers.shift);
                                 self.typeahead.reset();
                             } else if row.secondary_clicked() || (cfg!(target_os = "macos") && modifiers.ctrl && row.clicked()) {
                                 ui.memory_mut(|mem| mem.request_focus(list_id));
-                                if !selected { self.select(&entries, index, false, false); }
+                                if !selected { Self::select(&mut self.selection, &mut self.anchor, &mut self.active_path, &entries, index, false, false); }
                                 self.typeahead.reset();
                             }
                             if !busy && row.double_clicked() { action = Some(open_entry(entry)); }
@@ -514,25 +552,25 @@ impl NativeFilerPanel {
                                 ui.set_min_width(208.0);
                                 let picked = chosen(&entries, &self.selection);
                                 if picked.len() > 1 {
-                                    if remote && menu_action(ui, &t("Download {count} items").replace("{count}", &picked.len().to_string()), !busy) {
+                                    if remote && menu_action_icon(ui, &t("Download {count} items").replace("{count}", &picked.len().to_string()), !busy, Icon::Download) {
                                         action = Some(NativeFilerAction::Download(picked.iter().map(|entry| (*entry).clone()).collect()));
                                     }
                                     if remote { ui.separator(); }
                                     for (label, names) in [(t("Copy Paths"), false), (t("Copy Names"), true)] {
-                                        if menu_action(ui, label, true) {
+                                        if menu_action_icon(ui, label, true, Icon::Copy) {
                                             let text = picked.iter().map(|entry| if names { entry.name.as_str() } else { entry.path.as_str() }).collect::<Vec<_>>().join("\n");
                                             action = Some(NativeFilerAction::CopyText(text));
                                         }
                                     }
                                     return;
                                 }
-                                if menu_action(ui, t("Open"), !busy) { action = Some(open_entry(entry)); }
+                                if menu_action_icon(ui, t("Open"), !busy, Icon::FolderOpen) { action = Some(open_entry(entry)); }
                                 if !entry.is_dir {
                                     let mut open_with = |application| { action = Some(NativeFilerAction::OpenWith { path: entry.path.clone(), application }); };
                                     if open_with_apps.is_empty() {
-                                        if menu_action(ui, t("Open With…"), !busy) { open_with(None); }
+                                        if menu_action_icon(ui, t("Open With…"), !busy, Icon::ExternalLink) { open_with(None); }
                                     } else {
-                                        ui.add_enabled_ui(!busy, |ui| ui.menu_button(t("Open With"), |ui| {
+                                        ui.add_enabled_ui(!busy, |ui| crate::native_titlebar::menu_submenu_icon(ui, t("Open With"), Icon::ExternalLink, |ui| {
                                             ui.set_min_width(208.0);
                                             for application in open_with_apps {
                                                 if menu_action(ui, &application_label(application), !busy) { open_with(Some(application.clone())); }
@@ -542,14 +580,14 @@ impl NativeFilerPanel {
                                         }));
                                     }
                                 }
-                                if remote && menu_action(ui, t("Download…"), !busy) { action = Some(NativeFilerAction::Download(vec![(*entry).clone()])); }
-                                if can_calculate_size && !entry.is_symlink && menu_action(ui, t("Calculate Size"), !busy && !calculating_size) { action = Some(NativeFilerAction::CalculateSize((*entry).clone())); }
+                                if remote && menu_action_icon(ui, t("Download…"), !busy, Icon::Download) { action = Some(NativeFilerAction::Download(vec![(*entry).clone()])); }
+                                if can_calculate_size && !entry.is_symlink && menu_action_icon(ui, t("Calculate Size"), !busy && !calculating_size, Icon::PieChart) { action = Some(NativeFilerAction::CalculateSize((*entry).clone())); }
                                 ui.separator();
-                                if menu_action(ui, t("Copy Path"), true) { action = Some(NativeFilerAction::CopyText(entry.path.clone())); }
-                                if menu_action(ui, t("Copy Name"), true) { action = Some(NativeFilerAction::CopyText(entry.name.clone())); }
+                                if menu_action_icon(ui, t("Copy Path"), true, Icon::Copy) { action = Some(NativeFilerAction::CopyText(entry.path.clone())); }
+                                if menu_action_icon(ui, t("Copy Name"), true, Icon::Copy) { action = Some(NativeFilerAction::CopyText(entry.name.clone())); }
                                 ui.separator();
-                                if menu_action(ui, t("Rename…"), writable) { name_dialog = Some(new_name_dialog(NameDialogKind::Rename, Some(entry))); }
-                                if menu_action(ui, t("Delete…"), writable) { action = Some(NativeFilerAction::Remove { path: entry.path.clone() }); }
+                                if menu_action_icon(ui, t("Rename…"), writable, Icon::Edit) { name_dialog = Some(new_name_dialog(NameDialogKind::Rename, Some(entry))); }
+                                if menu_action_icon(ui, t("Delete…"), writable, Icon::Trash) { action = Some(NativeFilerAction::Remove { path: entry.path.clone() }); }
                             });
                         }
                     });
@@ -612,48 +650,54 @@ impl NativeFilerPanel {
         self.active_path = None;
     }
 
-    fn select(&mut self, entries: &[(&FileEntry, String)], index: usize, toggle: bool, range: bool) {
+    fn select(
+        selection: &mut HashSet<String>,
+        anchor: &mut Option<String>,
+        active_path: &mut Option<String>,
+        entries: &[(&FileEntry, &str)],
+        index: usize,
+        toggle: bool,
+        range: bool,
+    ) {
         let path = &entries[index].0.path;
-        self.active_path = Some(path.clone());
+        *active_path = Some(path.clone());
         if range {
-            if let Some(anchor) = entries.iter().position(|(entry, _)| self.anchor.as_deref() == Some(&entry.path)) {
-                self.selection = entries[anchor.min(index)..=anchor.max(index)].iter()
+            if let Some(anchor_index) = entries.iter().position(|(entry, _)| anchor.as_deref() == Some(&entry.path)) {
+                *selection = entries[anchor_index.min(index)..=anchor_index.max(index)].iter()
                     .map(|(entry, _)| entry.path.clone()).collect();
                 return;
             }
         }
-        self.anchor = Some(path.clone());
+        *anchor = Some(path.clone());
         if toggle {
-            if !self.selection.remove(path) { self.selection.insert(path.clone()); }
+            if !selection.remove(path) { selection.insert(path.clone()); }
         } else {
-            self.selection.clear();
-            self.selection.insert(path.clone());
+            selection.clear();
+            selection.insert(path.clone());
         }
     }
 
-    fn set_sort(&mut self, key: FilerSort) {
-        self.descending = if self.sort == key { !self.descending } else { key != FilerSort::Name };
-        self.sort = key;
-    }
-
-    fn draw_columns(&mut self, ui: &mut egui::Ui, show_size: bool) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
-        let (name, size, modified) = columns(rect, show_size || rect.width() >= SIZE_COLUMN_MIN_WIDTH);
+    fn draw_columns(ui: &mut egui::Ui, show_size: bool, row_height: f32, sort: &mut FilerSort, descending: &mut bool) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), egui::Sense::hover());
+        let (name, size, modified) = columns(rect, show_size);
         for (key, cell, label) in [(FilerSort::Name, name, "NAME"), (FilerSort::Size, size, "SIZE"), (FilerSort::Modified, modified, "MODIFIED")] {
             if cell.width() <= 0.0 { continue; }
             let response = ui.interact(cell, ui.make_persistent_id(("file-column", label)), egui::Sense::click());
-            let active = self.sort == key;
+            let active = *sort == key;
             let (text, faint, accent, _) = filer_text_colors(ui);
             let color = if active { accent } else if response.hovered() { text } else { faint };
             let label = chrome::tr(ui.ctx(), label);
-            let text = if active { format!("{label} {}", if self.descending { "↓" } else { "↑" }) } else { label.to_owned() };
+            let text = if active { format!("{label} {}", if *descending { "↓" } else { "↑" }) } else { label.to_owned() };
             chrome::row_text(ui, cell, &text, chrome::text_size(ui, -3.0), color, key != FilerSort::Name);
-            if response.clicked() { self.set_sort(key); }
+            if response.clicked() {
+                *descending = if *sort == key { !*descending } else { key != FilerSort::Name };
+                *sort = key;
+            }
         }
     }
 }
 
-fn entry_summary(ctx: &egui::Context, entries: &[(&FileEntry, String)]) -> String {
+fn entry_summary(ctx: &egui::Context, entries: &[(&FileEntry, &str)]) -> String {
     let (mut folders, mut files, mut links) = (0, 0, 0);
     for (entry, _) in entries {
         if entry.is_symlink { links += 1; }
@@ -668,7 +712,7 @@ fn entry_summary(ctx: &egui::Context, entries: &[(&FileEntry, String)]) -> Strin
     if parts.is_empty() { chrome::tr(ctx, "0 items").to_owned() } else { parts.join(" · ") }
 }
 
-fn chosen<'a>(entries: &'a [(&'a FileEntry, String)], selection: &HashSet<String>) -> Vec<&'a FileEntry> {
+fn chosen<'a>(entries: &'a [(&'a FileEntry, &'a str)], selection: &HashSet<String>) -> Vec<&'a FileEntry> {
     entries.iter().filter(|(entry, _)| selection.contains(&entry.path)).map(|(entry, _)| *entry).collect()
 }
 
@@ -683,6 +727,11 @@ fn new_name_dialog(kind: NameDialogKind, entry: Option<&FileEntry>) -> NameDialo
 
 fn menu_action(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     let clicked = crate::native_titlebar::menu_action(ui, label, None, enabled).clicked();
+    if clicked { ui.close(); }
+    clicked
+}
+fn menu_action_icon(ui: &mut egui::Ui, label: &str, enabled: bool, icon: Icon) -> bool {
+    let clicked = crate::native_titlebar::menu_action_icon(ui, label, None, enabled, icon).clicked();
     if clicked { ui.close(); }
     clicked
 }
@@ -726,20 +775,23 @@ fn filer_text_colors(ui: &egui::Ui) -> (egui::Color32, egui::Color32, egui::Colo
     if ui.visuals().dark_mode {
         (chrome::color(0xcccccc), chrome::color(0x6e7681), chrome::color(0x0078d4), chrome::color(0xc586c0))
     } else {
-        (chrome::color(0x3b3b3b), chrome::color(0x868686), chrome::color(0x005fb8), chrome::color(0x652d90))
+        (chrome::color(0x3b3b3b), chrome::color(0x616161), chrome::color(0x005fb8), chrome::color(0x652d90))
     }
 }
 
-fn draw_entry(ui: &mut egui::Ui, entry: &FileEntry, selected: bool, busy: bool, show_size: bool, bytes: Option<u64>) -> egui::Response {
+fn filer_row_height(ui: &egui::Ui) -> f32 {
+    ui.style().text_styles.get(&egui::TextStyle::Body).map_or(12.0, |font| font.size).max(14.0) + 10.0
+}
+
+fn draw_entry(ui: &mut egui::Ui, entry: &FileEntry, selected: bool, busy: bool, show_size: bool, bytes: Option<u64>, row_height: f32) -> egui::Response {
     let panel_font_size = ui.style().text_styles.get(&egui::TextStyle::Body).map_or(12.0, |font| font.size);
     let metadata_font_size = (panel_font_size - 2.0).max(8.0);
-    let row_height = 24.0_f32.max(panel_font_size + 10.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_height), egui::Sense::hover());
     let response = ui.interact(rect.shrink2(egui::vec2(4.0, 0.0)), ui.make_persistent_id(("native-filer-entry", &entry.path)),
         if busy { egui::Sense::click() } else { egui::Sense::click_and_drag() });
     if !ui.is_rect_visible(rect) { return response; }
     chrome::row_background(ui, &response, response.rect, selected);
-    let (mut name, size, date) = columns(rect, show_size || rect.width() >= SIZE_COLUMN_MIN_WIDTH);
+    let (mut name, size, date) = columns(rect, show_size && rect.width() >= SIZE_COLUMN_MIN_WIDTH);
     let (text, faint, _, symlink) = filer_text_colors(ui);
     let icon_center = egui::pos2(name.left() + 8.0, name.center().y);
     crate::native_file_icons::draw(ui, icon_center, entry);

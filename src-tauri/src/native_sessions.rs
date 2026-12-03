@@ -125,7 +125,7 @@ impl NativeSessionPanel {
                         let response = tree_row(ui, id, 0, t(title), Some(open), None, Some(count), false, 0.0);
                         self.handle_toggle(ui, &response, open);
                         response.context_menu(|ui| {
-                            if menu_item(ui, t("New group…")) { self.group_editor = Some(new_group(kind, None)); }
+                            if menu_item(ui, t("New group…"), Icon::NewFolder) { self.group_editor = Some(new_group(kind, None)); }
                             if kind == SessionKind::Ssh {
                                 ui.separator();
                                 if crate::native_titlebar::menu_action(ui, t("Import OpenSSH Config…"), None, true).clicked() {
@@ -133,7 +133,7 @@ impl NativeSessionPanel {
                                     ui.close();
                                 }
                             }
-                            if menu_item(ui, t("New session…")) { self.start_new_in(kind, None); }
+                            if menu_item(ui, t("New session…"), Icon::Plus) { self.start_new_in(kind, None); }
                         });
                         if open {
                             if show_builtin {
@@ -144,8 +144,9 @@ impl NativeSessionPanel {
                                     action = Some(NativeSessionAction::Connect(final_profile(new_profile(SessionKind::Local))));
                                 }
                                 builtin.context_menu(|ui| {
-                                    if menu_item(ui, t("Connect")) {
+                                    if crate::native_titlebar::menu_action_icon(ui, t("Connect"), None, true, Icon::Plug).clicked() {
                                         action = Some(NativeSessionAction::Connect(final_profile(new_profile(SessionKind::Local))));
+                                        ui.close();
                                     }
                                 });
                             }
@@ -224,40 +225,36 @@ impl NativeSessionPanel {
                 *action = Some(NativeSessionAction::Open { profile_id: profile.id.clone() });
             }
             response.context_menu(|ui| {
-                if menu_item(ui, t("Connect")) {
+                if crate::native_titlebar::menu_action_icon(ui, t("Connect"), None, true, Icon::Plug).clicked() {
                     *action = Some(NativeSessionAction::Open { profile_id: profile.id.clone() });
+                    ui.close();
                 }
-                if menu_item(ui, t("Edit…")) {
+                if crate::native_titlebar::menu_action_icon(ui, t("Edit…"), None, true, Icon::Edit).clicked() {
                     self.editor = Some(ProfileEditor { draft: profile.clone(), existing: true });
+                    ui.close();
                 }
-                if menu_item(ui, t("Duplicate")) {
+                if crate::native_titlebar::menu_action_icon(ui, t("Duplicate"), None, true, Icon::Copy).clicked() {
                     *action = Some(NativeSessionAction::Duplicate { profile_id: profile.id.clone() });
+                    ui.close();
                 }
-                ui.menu_button(t("Move to Group"), |ui| {
+                crate::native_titlebar::menu_submenu_icon(ui, t("Move to Group"), Icon::Move, |ui| {
                     let mut group_id = profile.group_id.clone();
-                    let groups = tree.groups.iter().filter(|g| same_group_category(g.kind, profile.kind)).count();
-                    if groups == 0 {
-                        let label = t("{section} (no group)").replace("{section}", t(kind_label(profile.kind)));
-                        if crate::native_titlebar::menu_radio(ui, profile.group_id.is_none(), &label).clicked() {
-                            let mut moved = profile.clone();
-                            moved.group_id = None;
-                            *action = Some(NativeSessionAction::Update(moved));
-                            ui.close();
-                        }
-                        let _ = crate::native_titlebar::menu_action(ui, t("No groups yet"), None, false);
-                    } else {
-                        group_picker(ui, ("move-profile", &profile.id), &mut group_id, profile.kind, tree.groups, None);
-                        if group_id != profile.group_id {
-                            let mut moved = profile.clone();
-                            moved.group_id = group_id;
-                            *action = Some(NativeSessionAction::Update(moved));
-                            ui.close();
-                        }
+                    let has_groups = tree.groups.iter().any(|group| same_group_category(group.kind, profile.kind));
+                    let root_label = t("{section} (no group)").replace("{section}", t(kind_label(profile.kind)));
+                    group_options(ui, &mut group_id, profile.kind, tree.groups, None, &root_label);
+                    if !has_groups {
+                        let _ = crate::native_titlebar::menu_action_icon(ui, t("No groups yet"), None, false, Icon::Move);
+                    }
+                    if group_id != profile.group_id {
+                        let mut moved = profile.clone();
+                        moved.group_id = group_id;
+                        *action = Some(NativeSessionAction::Update(moved));
                     }
                 });
                 ui.separator();
-                if menu_item(ui, t("Delete…")) {
+                if crate::native_titlebar::menu_action_icon(ui, t("Delete…"), None, true, Icon::Trash).clicked() {
                     self.confirmation = Some(Confirmation { id: profile.id.clone(), name: profile.name.clone(), group: false });
+                    ui.close();
                 }
             });
         }
@@ -266,24 +263,31 @@ impl NativeSessionPanel {
     fn show_group_menu(&mut self, ui: &mut egui::Ui, group: &SessionGroup, tree: &SessionTree<'_>,
         action: &mut Option<NativeSessionAction>) {
         let t = chrome::translator(ui.ctx());
-        if menu_item(ui, t("New session…")) { self.start_new_in(group.kind, Some(group.id.as_str())); }
-        if menu_item(ui, t("New subgroup…")) {
+        if crate::native_titlebar::menu_action_icon(ui, t("New session…"), None, true, Icon::Plus).clicked() {
+            self.start_new_in(group.kind, Some(group.id.as_str()));
+            ui.close();
+        }
+        if crate::native_titlebar::menu_action_icon(ui, t("New subgroup…"), None, true, Icon::NewFolder).clicked() {
             self.group_editor = Some(new_group(group.kind, Some(group.id.as_str())));
+            ui.close();
         }
         ui.separator();
-        if menu_item(ui, t("Rename Group…")) { self.group_editor = Some(group.clone()); }
-        ui.menu_button(t("Move to"), |ui| {
+        if crate::native_titlebar::menu_action_icon(ui, t("Rename Group…"), None, true, Icon::Edit).clicked() {
+            self.group_editor = Some(group.clone());
+            ui.close();
+        }
+        crate::native_titlebar::menu_submenu_icon(ui, t("Move to"), Icon::Move, |ui| {
             let mut parent_id = group.parent_id.clone();
-            group_picker(ui, ("move-group", &group.id), &mut parent_id, group.kind, tree.groups, Some(group.id.as_str()));
+            group_options(ui, &mut parent_id, group.kind, tree.groups, Some(group.id.as_str()), t("No group"));
             if parent_id != group.parent_id {
                 let mut moved = group.clone();
                 moved.parent_id = parent_id;
                 *action = Some(NativeSessionAction::SaveGroup(moved));
-                ui.close();
             }
         });
-        if menu_item(ui, t("Delete group…")) {
+        if crate::native_titlebar::menu_action_icon(ui, t("Delete group…"), None, true, Icon::Trash).clicked() {
             self.confirmation = Some(Confirmation { id: group.id.clone(), name: group.name.clone(), group: true });
+            ui.close();
         }
     }
     fn dialogs(&mut self, ctx: &egui::Context, profiles: &[SessionProfile], groups: &[SessionGroup], serial_ports: &[SerialPortDesc])
@@ -323,14 +327,15 @@ impl NativeSessionPanel {
                     group_picker(ui, "group-parent", &mut group.parent_id, group.kind, groups, Some(group.id.as_str()));
                 });
                 ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(t("Enter to confirm · Esc to cancel"));
+                let choice = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let valid = !group.name.trim().is_empty();
                     let save = chrome::primary(ui, t("Save"), valid).clicked()
                         || (valid && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    let choice = if save { Some(true) } else if ui.button(t("Cancel")).clicked() { Some(false) } else { None };
-                    ui.weak(t("Enter to confirm · Esc to cancel"));
-                    choice
-                }).inner
+                    let cancel = ui.button(t("Cancel")).clicked();
+                    if cancel { Some(false) } else if save { Some(true) } else { None }
+                }).inner;
+                choice
             });
             match popup.inner.or_else(|| popup.should_close().then_some(false)) {
                 Some(true) => {
@@ -353,7 +358,8 @@ impl NativeSessionPanel {
                 let badge_color = profile_color(&editor.draft);
                 let badge_icon = match editor.draft.kind {
                     SessionKind::Ftp | SessionKind::Sftp => Icon::Folder,
-                    SessionKind::Serial => Icon::Target,
+                    SessionKind::Serial => Icon::CircuitBoard,
+                    SessionKind::Local => Icon::Terminal,
                     _ => Icon::Server,
                 };
                 ui.horizontal(|ui| {
@@ -389,14 +395,15 @@ impl NativeSessionPanel {
                     }
                     ui.weak(t("Enter to confirm · Esc to cancel"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !editor.existing && ui.add_enabled(error.is_none() && valid_connection(draft), egui::Button::new(t("Connect")))
+                        if ui.button(t("Cancel")).clicked() { choice = ProfileDialogChoice::Cancel; }
+                        if editor.existing {
+                            if chrome::primary(ui, t("Save"), error.is_none()).clicked() {
+                                choice = ProfileDialogChoice::Save;
+                            }
+                        } else if chrome::primary(ui, t("Connect"), error.is_none() && valid_connection(draft))
                             .on_disabled_hover_text(t("Enter the host or serial port to connect")).clicked() {
                             choice = ProfileDialogChoice::Connect;
                         }
-                        if ui.add_enabled(error.is_none(), egui::Button::new(t("Save"))).clicked() {
-                            choice = ProfileDialogChoice::Save;
-                        }
-                        if ui.button(t("Cancel")).clicked() { choice = ProfileDialogChoice::Cancel; }
                     });
                 });
                 choice
@@ -512,7 +519,7 @@ fn profile_row_actions(ui: &mut egui::Ui, row: &egui::Response, id: egui::Id, vi
     let mut clicked = None;
     for (index, icon, label, action) in [
         (0, Icon::Edit, "Edit", ProfileRowAction::Edit),
-        (1, Icon::Close, "Delete", ProfileRowAction::Delete),
+        (1, Icon::Trash, "Delete", ProfileRowAction::Delete),
     ] {
         if !visible { continue; }
         let rect = egui::Rect::from_min_size(egui::pos2(right - (2 - index) as f32 * 24.0, top), egui::vec2(24.0, 24.0));
@@ -531,8 +538,8 @@ fn row_key(ui: &egui::Ui, row: &egui::Response, key: egui::Key) -> bool {
     row.has_focus() && ui.input(|i| i.key_pressed(key))
 }
 
-fn menu_item(ui: &mut egui::Ui, title: &str) -> bool {
-    let clicked = crate::native_titlebar::menu_action(ui, title, None, true).clicked();
+fn menu_item(ui: &mut egui::Ui, title: &str, icon: Icon) -> bool {
+    let clicked = crate::native_titlebar::menu_action_icon(ui, title, None, true, icon).clicked();
     if clicked { ui.close(); }
     clicked
 }
@@ -609,10 +616,17 @@ fn session_color_picker(ui: &mut egui::Ui, profile: &mut SessionProfile) {
 }
 
 fn group_picker(ui: &mut egui::Ui, id: impl egui::AsIdSalt, parent: &mut Option<String>, kind: SessionKind,
-    groups: &[SessionGroup], exclude: Option<&str>) -> bool {
-    let mut changed = false;
+    groups: &[SessionGroup], exclude: Option<&str>) {
     let selected = parent.as_deref().and_then(|id| groups.iter().find(|g| g.id == id)).map_or(chrome::tr(ui.ctx(), "No group"), |g| g.name.as_str());
-    let mut options = Vec::new();
+    let root_label = chrome::tr(ui.ctx(), "No group");
+    popup_select(ui, id, selected, |ui| group_options(ui, parent, kind, groups, exclude, root_label));
+}
+
+fn group_options(ui: &mut egui::Ui, parent: &mut Option<String>, kind: SessionKind,
+    groups: &[SessionGroup], exclude: Option<&str>, root_label: &str) {
+    if crate::native_titlebar::menu_radio(ui, parent.is_none(), root_label).clicked() {
+        *parent = None;
+    }
     for group in groups.iter().filter(|g| same_group_category(g.kind, kind)) {
         let mut ancestor = Some(group);
         let mut names = Vec::new();
@@ -623,20 +637,11 @@ fn group_picker(ui: &mut egui::Ui, id: impl egui::AsIdSalt, parent: &mut Option<
         }
         if ancestor.is_some() { continue; }
         names.reverse();
-        options.push((group, names.join(" / ")));
-    }
-    popup_select(ui, id, selected, |ui| {
-        let no_group = chrome::tr(ui.ctx(), "No group");
-        if crate::native_titlebar::menu_radio(ui, parent.is_none(), no_group).clicked() { changed = parent.take().is_some(); }
-        for (group, label) in &options {
-            if crate::native_titlebar::menu_radio(ui, parent.as_deref() == Some(group.id.as_str()), label).clicked()
-                && parent.as_deref() != Some(group.id.as_str()) {
-                *parent = Some(group.id.clone());
-                changed = true;
-            }
+        if crate::native_titlebar::menu_radio(ui, parent.as_deref() == Some(group.id.as_str()), &names.join(" / ")).clicked()
+            && parent.as_deref() != Some(group.id.as_str()) {
+            *parent = Some(group.id.clone());
         }
-    });
-    changed
+    }
 }
 
 
@@ -1060,11 +1065,17 @@ fn kind_tiles(ui: &mut egui::Ui, kind: &mut SessionKind) {
         SessionKind::Serial => "Device port",
         _ => "Local shell",
     };
+    let icon = |category: SessionKind| match category {
+        SessionKind::Ssh => Icon::Server,
+        SessionKind::Ftp => Icon::Folder,
+        SessionKind::Serial => Icon::CircuitBoard,
+        _ => Icon::Terminal,
+    };
     ui.horizontal(|ui| {
         for (index, (title, category)) in CATEGORIES.into_iter().enumerate() {
             if index > 0 { ui.add_space(gap); }
             let selected = same_group_category(*kind, category);
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 56.0), egui::Sense::click());
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 64.0), egui::Sense::click());
             let hovered = response.hovered();
             let fill = if selected { ui.visuals().selection.bg_fill.gamma_multiply(0.20) }
                 else if hovered { ui.visuals().widgets.hovered.weak_bg_fill }
@@ -1073,9 +1084,10 @@ fn kind_tiles(ui: &mut egui::Ui, kind: &mut SessionKind) {
                 else if hovered { ui.visuals().widgets.hovered.fg_stroke.color }
                 else { ui.visuals().widgets.inactive.bg_stroke.color };
             ui.painter().rect(rect, 6.0, fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
-            ui.painter().text(rect.center() - egui::vec2(0.0, 8.0), egui::Align2::CENTER_CENTER,
+            chrome::draw_icon(ui, egui::pos2(rect.center().x, rect.center().y - 19.0), icon(category), ui.visuals().text_color());
+            ui.painter().text(rect.center() - egui::vec2(0.0, 1.0), egui::Align2::CENTER_CENTER,
                 chrome::tr(ui.ctx(), title), egui::FontId::proportional(chrome::text_size(ui, -2.0)), ui.visuals().text_color());
-            ui.painter().text(rect.center() + egui::vec2(0.0, 10.0), egui::Align2::CENTER_CENTER,
+            ui.painter().text(rect.center() + egui::vec2(0.0, 14.0), egui::Align2::CENTER_CENTER,
                 chrome::tr(ui.ctx(), subtitle(category)), egui::FontId::proportional(chrome::text_size(ui, -4.0)), ui.visuals().weak_text_color());
             if response.clicked() && !selected { *kind = category; }
         }

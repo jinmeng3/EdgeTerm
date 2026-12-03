@@ -127,12 +127,12 @@ impl NativeSenderPanel {
         let ctx = ui.ctx().clone();
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
-            let narrow = ui.available_width() < 440.0;
+            let narrow = ui.available_width() < 620.0;
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), chrome::HEADER_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 chrome::title(ui, Icon::Send, t("SENDER"), None);
-                if !compact {
+                if !compact && !narrow {
                     ui.add_space(10.0);
                     ui.label(t("Ending"));
                     egui::ComboBox::from_id_salt("sender-ending")
@@ -433,42 +433,87 @@ impl NativeSenderPanel {
         let can_send = !ids.is_empty() && !self.draft.text.is_empty();
         let mut run = submit && can_send && !running;
         let placeholder = format!("{} ({})；{}", t("Type a command"), ending_label(self.draft.ending), t("Shift+Enter adds a line"));
-        let text = ui.horizontal(|ui| {
-            let width = (ui.available_width() - 400.0).max(160.0);
-            let text = ui.add(egui::TextEdit::multiline(&mut self.draft.text).id(text_id)
-                .font(egui::TextStyle::Monospace).desired_rows(1).desired_width(width)
-                .hint_text(placeholder)
-                .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)));
-            if chrome::action(ui, Icon::Close, t("Clear command"), !self.draft.text.is_empty()).clicked() {
-                self.draft.text.clear();
-                text.request_focus();
-            }
-            ui.separator();
-            if running {
-                if chrome::action(ui, Icon::Close, t("Stop sending"), true).clicked() { actions.push(NativeSenderAction::Stop); }
-            } else if chrome::primary(ui, t("Run"), can_send).clicked() { run = true; }
-            if chrome::action(ui, Icon::Clock, t("Repeat settings"), true).clicked() { self.show_repeat = !self.show_repeat; }
-            ui.separator();
-            ui.add(egui::TextEdit::singleline(&mut self.draft.name).hint_text(t("Tag name (optional)")).desired_width(140.0));
-            let save = ui.add_enabled(!self.draft.text.trim().is_empty(),
-                egui::Button::new(if editing { t("Update") } else { t("Save") }));
-            let mut picked: Option<CommandScope> = None;
-            egui::Popup::from_toggle_button_response(&save).show(|ui| {
-                ui.set_width(208.0);
-                ui.label(chrome::tr(ui.ctx(), if editing { "Update and list under" } else { "Save and list under" }));
-                let mut scope = self.draft.scope.clone();
-                if Self::scope_options(ui, groups, profiles, &mut scope) { picked = Some(scope); }
+        let narrow = ui.available_width() < 620.0;
+        let text = if narrow {
+            ui.horizontal(|ui| {
+                ui.label(t("Targets"));
+                self.target_picker(ui, sessions);
             });
-            if let Some(scope) = picked {
-                self.draft.scope = scope;
-                let mut draft = self.draft.clone();
-                if draft.name.trim().is_empty() { draft.name = first_line(&draft.text).trim().to_owned(); }
-                actions.push(if editing { NativeSenderAction::Update(draft) } else { NativeSenderAction::Save(draft) });
-                if editing { self.cancel_edit(); }
-            }
-            if editing && ui.button(t("Cancel edit")).clicked() { self.cancel_edit(); }
+            let text = ui.horizontal(|ui| {
+                let width = (ui.available_width() - 72.0).max(160.0);
+                let text = ui.add(egui::TextEdit::multiline(&mut self.draft.text).id(text_id)
+                    .font(egui::TextStyle::Monospace).desired_rows(1).desired_width(width)
+                    .hint_text(placeholder)
+                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)));
+                if chrome::action(ui, Icon::Close, t("Clear command"), !self.draft.text.is_empty()).clicked() {
+                    self.draft.text.clear();
+                    text.request_focus();
+                }
+                if running {
+                    if chrome::action(ui, Icon::DebugStop, t("Stop sending"), true).clicked() { actions.push(NativeSenderAction::Stop); }
+                } else if chrome::action(ui, Icon::RunCompact, t("Run"), can_send).clicked() { run = true; }
+                text
+            }).inner;
+            ui.horizontal_wrapped(|ui| {
+                if chrome::action(ui, Icon::Watch, t("Repeat settings"), true).clicked() { self.show_repeat = !self.show_repeat; }
+                ui.add(egui::TextEdit::singleline(&mut self.draft.name).hint_text(t("Tag name (optional)")).desired_width(140.0));
+                let save = ui.add_enabled(!self.draft.text.trim().is_empty(),
+                    egui::Button::new(if editing { t("Update") } else { t("Save") }));
+                let mut picked: Option<CommandScope> = None;
+                egui::Popup::from_toggle_button_response(&save).show(|ui| {
+                    ui.set_width(208.0);
+                    ui.label(chrome::tr(ui.ctx(), if editing { "Update and list under" } else { "Save and list under" }));
+                    let mut scope = self.draft.scope.clone();
+                    if Self::scope_options(ui, groups, profiles, &mut scope) { picked = Some(scope); }
+                });
+                if let Some(scope) = picked {
+                    self.draft.scope = scope;
+                    let mut draft = self.draft.clone();
+                    if draft.name.trim().is_empty() { draft.name = first_line(&draft.text).trim().to_owned(); }
+                    actions.push(if editing { NativeSenderAction::Update(draft) } else { NativeSenderAction::Save(draft) });
+                    if editing { self.cancel_edit(); }
+                }
+                if editing && ui.button(t("Cancel edit")).clicked() { self.cancel_edit(); }
+            });
             text
-        }).inner;
+        } else {
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 400.0).max(160.0);
+                let text = ui.add(egui::TextEdit::multiline(&mut self.draft.text).id(text_id)
+                    .font(egui::TextStyle::Monospace).desired_rows(1).desired_width(width)
+                    .hint_text(placeholder)
+                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)));
+                if chrome::action(ui, Icon::Close, t("Clear command"), !self.draft.text.is_empty()).clicked() {
+                    self.draft.text.clear();
+                    text.request_focus();
+                }
+                ui.separator();
+                if running {
+                    if chrome::action(ui, Icon::DebugStop, t("Stop sending"), true).clicked() { actions.push(NativeSenderAction::Stop); }
+                } else if chrome::action(ui, Icon::RunCompact, t("Run"), can_send).clicked() { run = true; }
+                if chrome::action(ui, Icon::Watch, t("Repeat settings"), true).clicked() { self.show_repeat = !self.show_repeat; }
+                ui.separator();
+                ui.add(egui::TextEdit::singleline(&mut self.draft.name).hint_text(t("Tag name (optional)")).desired_width(140.0));
+                let save = ui.add_enabled(!self.draft.text.trim().is_empty(),
+                    egui::Button::new(if editing { t("Update") } else { t("Save") }));
+                let mut picked: Option<CommandScope> = None;
+                egui::Popup::from_toggle_button_response(&save).show(|ui| {
+                    ui.set_width(208.0);
+                    ui.label(chrome::tr(ui.ctx(), if editing { "Update and list under" } else { "Save and list under" }));
+                    let mut scope = self.draft.scope.clone();
+                    if Self::scope_options(ui, groups, profiles, &mut scope) { picked = Some(scope); }
+                });
+                if let Some(scope) = picked {
+                    self.draft.scope = scope;
+                    let mut draft = self.draft.clone();
+                    if draft.name.trim().is_empty() { draft.name = first_line(&draft.text).trim().to_owned(); }
+                    actions.push(if editing { NativeSenderAction::Update(draft) } else { NativeSenderAction::Save(draft) });
+                    if editing { self.cancel_edit(); }
+                }
+                if editing && ui.button(t("Cancel edit")).clicked() { self.cancel_edit(); }
+                text
+            }).inner
+        };
         if std::mem::take(&mut self.focus_composer) { text.request_focus(); }
         if run {
             if let Some(action) = make_send(&self.draft.text, self.draft.ending, &ids, self.repeat_count) {

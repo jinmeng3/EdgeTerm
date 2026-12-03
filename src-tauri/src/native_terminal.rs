@@ -8,6 +8,7 @@ use super::{NativeApp, NativeTerminal};
 use crate::native_preferences::NativePreferences;
 use crate::native_shortcuts::{self, NativeShortcutCommand as Command};
 use crate::native_theme::Palette;
+use crate::native_panel_style::Icon;
 use crate::store::Store;
 
 pub(crate) fn apply_backspace(ctx: &egui::Context, erase: char) {
@@ -98,8 +99,8 @@ pub(crate) fn terminal_mouse(
     let selected = egui::Popup::menu(response).id(menu_id).open_memory(open).at_pointer_fixed().show(|ui| {
         ui.set_min_width(200.0);
         let mut action = None;
-        for (command, enabled) in [(Command::Copy, has_selection), (Command::Paste, accepting_input),
-            (Command::SelectAll, true), (Command::Clear, true), (Command::RevealCwd, true)]
+        for (command, enabled, icon) in [(Command::Copy, has_selection, Icon::Copy), (Command::Paste, accepting_input, Icon::Paste),
+            (Command::SelectAll, true, Icon::ListSelection), (Command::Clear, true, Icon::ClearAll), (Command::RevealCwd, true, Icon::FolderOpen)]
         {
             if matches!(command, Command::Clear | Command::RevealCwd) { ui.separator(); }
             let (en, zh) = if command == Command::RevealCwd {
@@ -107,7 +108,7 @@ pub(crate) fn terminal_mouse(
             } else { command.labels() };
             let label = if use_zh { zh } else { en };
             let shortcut = native_shortcuts::binding_label(&preferences.shortcuts, command);
-            if crate::native_titlebar::menu_action(ui, label, Some(&shortcut), enabled).clicked() {
+            if crate::native_titlebar::menu_action_icon(ui, label, Some(&shortcut), enabled, icon).clicked() {
                 action = Some(command);
             }
         }
@@ -435,7 +436,7 @@ impl NativeApp {
                 if let Some(target) = target {
                     let id = id.clone();
                     if let Err(error) = self.send_terminal_input(&id, target, &payload) {
-                        self.notice = Some(error.to_string());
+                        self.notice = Some(crate::native_app::NativeNotice::failure(error.to_string()));
                     }
                 }
             }

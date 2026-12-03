@@ -1,16 +1,33 @@
 use eframe::egui::{self, Color32, Key, Modifiers, Rect};
+use crate::native_panel_style::{self as chrome, Icon};
 use egui_xterm::{SearchMatch, SearchQuery, SelectionKind, Terminal, TerminalInput, TerminalResponse, TerminalRuntime};
 
 const MATCH_LIMIT: usize = 1000;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Options {
     case: bool,
     word: bool,
     regex: bool,
 }
+ 
+#[derive(Clone, PartialEq, Eq)]
+struct SearchKey {
+    text: String,
+    options: Options,
+    damage: u64,
+    alternate: bool,
+    scope: Option<Scope>,
+}
 
-#[derive(Clone, Copy)]
+impl SearchKey {
+    fn matches(&self, text: &str, options: Options, damage: u64, alternate: bool, scope: Option<Scope>) -> bool {
+        self.text == text && self.options == options && self.damage == damage
+            && self.alternate == alternate && self.scope == scope
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Match {
     first: (u64, usize),
     last: (u64, usize),
@@ -22,7 +39,7 @@ impl Match {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Scope {
     range: Match,
     columns: Option<(usize, usize)>,
@@ -62,6 +79,8 @@ pub(crate) struct TerminalSearch {
     options: Options,
     scope: Option<Scope>,
     matches: Vec<Match>,
+    raw_matches: Vec<Match>,
+    search_key: Option<SearchKey>,
     index: Option<usize>,
     error: Option<String>,
     no_selection: bool,
@@ -148,18 +167,17 @@ impl TerminalSearch {
                             }
                         }
                         dirty |= field.response.changed();
-                        for (value, label, hint) in [
-                            (&mut self.options.case, "Aa", "Match Case"),
-                            (&mut self.options.word, "Ab", "Match Whole Word"),
-                            (&mut self.options.regex, ".*", "Use Regular Expression"),
+                        for (value, icon, hint) in [
+                            (&mut self.options.case, Icon::CaseSensitive, "Match Case"),
+                            (&mut self.options.word, Icon::WholeWord, "Match Whole Word"),
+                            (&mut self.options.regex, Icon::Regex, "Use Regular Expression"),
                         ] {
-                            if ui.selectable_label(*value, label).on_hover_text(t(hint)).clicked() {
+                            if search_icon_button(ui, icon, t(hint), *value).clicked() {
                                 *value = !*value;
                                 dirty = true;
                             }
                         }
-                        toggle_scope |= ui.selectable_label(self.scope.is_some(), "≡")
-                            .on_hover_text(t("Find in Selection")).clicked();
+                        toggle_scope |= search_icon_button(ui, Icon::ListSelection, t("Find in Selection"), self.scope.is_some()).clicked();
                         let count = self.matches.len();
                         let total = if count == MATCH_LIMIT { format!("{count}+") } else { count.to_string() };
                         if !self.text.is_empty() && count == 0 {
@@ -169,9 +187,9 @@ impl TerminalSearch {
                         } else if count > 0 {
                             ui.label(total);
                         }
-                        if ui.small_button("↑").on_hover_text(t("Previous match")).clicked() { step = -1; }
-                        if ui.small_button("↓").on_hover_text(t("Next match")).clicked() { step = 1; }
-                        close |= ui.small_button("×").on_hover_text(t("Close")).clicked();
+                        if search_icon_button(ui, Icon::Up, t("Previous match"), false).clicked() { step = -1; }
+                        if search_icon_button(ui, Icon::Down, t("Next match"), false).clicked() { step = 1; }
+                        close |= search_icon_button(ui, Icon::Close, t("Close"), false).clicked();
                     });
                     if let Some(error) = &self.error {
                         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -184,6 +202,8 @@ impl TerminalSearch {
             self.open = false;
             self.scope = None;
             self.matches.clear();
+            self.raw_matches.clear();
+            self.search_key = None;
             self.index = None;
             self.damage = None;
             self.error = None;
@@ -235,20 +255,32 @@ impl TerminalSearch {
         self.error = None;
         self.index = None;
         if self.text.is_empty() { return; }
-        let query = SearchQuery::literal(&self.text).with_regex(self.options.regex)
-            .with_case_sensitive(self.options.case).with_whole_word(self.options.word);
-        match terminal.search(&query) {
-            Ok(matches) => {
-                let alternate = terminal.active_modes().alt_screen;
-                let oldest = terminal.grid().oldest_abs_line().0;
-                self.matches.extend(matches.into_iter().map(|m| absolute(m, oldest)).filter(|&found| {
-                    self.scope.is_none_or(|scope| scope.alternate == alternate && scope.contains(found))
-                }).take(MATCH_LIMIT));
-                self.index = previous.and_then(|point| self.matches.iter().position(|item| item.first == point));
+        let damage = terminal.damage_epoch();
+        let alternate = terminal.active_modes().alt_screen;
+        let reusable = self.search_key.as_ref().is_some_and(|key| {
+            key.matches(&self.text, self.options, damage, alternate, self.scope)
+        });
+        if !reusable {
+            self.raw_matches.clear();
+            self.search_key = None;
+            let query = SearchQuery::literal(&self.text).with_regex(self.options.regex)
+                .with_case_sensitive(self.options.case).with_whole_word(self.options.word);
+            match terminal.search(&query) {
+                Ok(matches) => {
+                    let oldest = terminal.grid().oldest_abs_line().0;
+                    self.raw_matches.extend(matches.into_iter().map(|m| absolute(m, oldest))
+                        .filter(|&found| self.scope.is_none_or(|scope| scope.alternate == alternate && scope.contains(found)))
+                        .take(MATCH_LIMIT));
+                    self.search_key = Some(SearchKey {
+                        text: self.text.clone(), options: self.options, damage, alternate, scope: self.scope,
+                    });
+                }
+                Err(error) => self.error = Some(error.to_string()),
             }
-            Err(error) => self.error = Some(error.to_string()),
+            terminal.clear_search();
         }
-        terminal.clear_search();
+        self.matches.extend(self.raw_matches.iter().copied());
+        self.index = previous.and_then(|point| self.matches.iter().position(|item| item.first == point));
     }
 
     fn paint(&self, ui: &egui::Ui, terminal: &Terminal, rendered: &TerminalResponse, clip: Rect) {
@@ -280,6 +312,17 @@ impl TerminalSearch {
     }
 }
 
+fn search_icon_button(ui: &mut egui::Ui, icon: Icon, hint: &str, selected: bool) -> egui::Response {
+    let button = egui::Button::new("").selected(selected).min_size(egui::vec2(24.0, 24.0));
+    let response = ui.add(button);
+    let color = if response.hovered() || response.has_focus() || selected {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    chrome::draw_icon(ui, response.rect.center(), icon, color);
+    response.on_hover_text(hint)
+}
 fn absolute(found: SearchMatch, oldest: u64) -> Match {
     Match {
         first: (oldest + found.line as u64, usize::from(found.start_col)),
@@ -308,4 +351,42 @@ mod tests {
         assert_eq!(search.matches.len(), 2);
         assert_eq!(search.matches[0].first.0, search.scope.unwrap().range.first.0);
     }
+    #[test]
+    fn invalid_regex_does_not_reuse_cleared_cached_matches() {
+        let mut terminal = Terminal::new(64, 4, Default::default());
+        terminal.advance(b"foo foo");
+        let mut search = TerminalSearch { text: "foo".into(), ..Default::default() };
+        search.refresh(&mut terminal);
+        assert_eq!(search.matches.len(), 2);
+
+        search.text = "[".into();
+        search.options.regex = true;
+        search.refresh(&mut terminal);
+        assert!(search.error.is_some());
+
+        search.text = "foo".into();
+        search.options.regex = false;
+        search.refresh(&mut terminal);
+        assert_eq!(search.matches.len(), 2);
+    }
+
+    #[test]
+    fn scoped_results_after_global_match_limit_are_kept() {
+        let mut terminal = Terminal::new(64, 4, Default::default());
+        let mut contents = Vec::new();
+        for _ in 0..1004 {
+            contents.extend_from_slice(b"foo\r\n");
+        }
+        contents.extend_from_slice(b"foo");
+        terminal.advance(&contents);
+        terminal.selection_start(3, 0, SelectionKind::Stream);
+        terminal.selection_update(3, 3);
+        terminal.selection_finish();
+
+        let mut search = TerminalSearch { text: "foo".into(), scope: Scope::current(&terminal), ..Default::default() };
+        search.refresh(&mut terminal);
+        assert_eq!(search.raw_matches.len(), 1);
+        assert_eq!(search.matches.len(), 1);
+    }
+
 }
