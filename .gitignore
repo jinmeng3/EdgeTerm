@@ -34,6 +34,9 @@ lerna-debug.log*
 .DS_Store
 Thumbs.db
 
+# Configuration the app writes beside the executable when launched from the repository root
+/data/
+
 # Editors and IDEs
 .vscode/
 .idea/

@@ -14,8 +14,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 eframe = "0.37"
-egui_xterm = "0.3"
+# egui_xterm 0.3.0 with independent row height in the reflow layout.
+egui_xterm = { path = "vendor/egui_xterm" }
 fontique = "0.11"
+skrifa = "0.44"
 rfd = "0.15"
 open = "5"
 serde = { version = "1", features = ["derive"] }
@@ -84,10 +86,15 @@ objc2-app-kit = { version = "0.3", features = ["block2", "NSApplication", "NSCur
 # registry MachineGuid the credential key is bound to, and WM_SYSCOMMAND
 # handling for native window controls.
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Wdk_System_Threading"] }
 
 # Reads the clipboard for pastes the app's clipboard API refuses.
 clipboard-win = "5.4"
+
+[patch.crates-io]
+# RGB glyph masks and per-channel blending for Windows text.
+epaint = { path = "vendor/epaint" }
+egui-wgpu = { path = "vendor/egui-wgpu" }
 
 [profile.release]
 codegen-units = 1

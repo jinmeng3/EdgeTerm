@@ -1426,6 +1426,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serialport",
+ "skrifa",
  "suppaftp",
  "tokio",
  "uuid",
@@ -1495,8 +1496,6 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.37.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0309cbe1febed48af5b974e4bcc424b35e9664863a4d402697147b57a488c864"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1569,8 +1568,6 @@ dependencies = [
 [[package]]
 name = "egui_xterm"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7de49ce480ed0709056012f381d140a9a82f1ecf7bd2b943cb461647234174c6"
 dependencies = [
  "egui",
  "egui_xterm_core",
@@ -1677,8 +1674,6 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.37.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97bac86ae3dde93fc3951e790951caea739ff39a6c89d909cdaf1d9278dbb1bd"
 dependencies = [
  "ahash",
  "bytemuck",
