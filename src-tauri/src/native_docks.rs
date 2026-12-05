@@ -199,7 +199,7 @@ impl NativeApp {
                         let grip = ui.interact(header, ui.scope_id().with("dock-header"), Sense::click_and_drag());
                         if grip.drag_started() { self.dock_interaction.drag = Some(tool); }
                         grip.context_menu(|ui| {
-                            ui.set_min_width(208.0);
+                            ui.set_min_width(240.0);
                             for destination in Dock::ALL {
                                 if crate::native_titlebar::menu_radio(ui, dock == destination, destination.label(use_zh))
                                     .on_hover_text(destination.label(use_zh)).clicked() {

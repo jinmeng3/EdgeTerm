@@ -17,17 +17,17 @@ pub(super) fn menu(ui: &mut egui::Ui, label: &str, colors: &Palette,
             .min_size(Vec2::new(38.0, 26.0))
             .corner_radius(4);
         egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
-            ui.set_min_width(208.0);
+            ui.set_min_width(MENU_ITEM_WIDTH);
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
             content(ui);
         }).0
     }).inner
 }
-const MENU_ITEM_WIDTH: f32 = 208.0;
-const MENU_ITEM_HEIGHT: f32 = 28.0;
-const MENU_LABEL_LEFT: f32 = 32.0;
-const MENU_SHORTCUT_RIGHT: f32 = 9.0;
+const MENU_ITEM_WIDTH: f32 = 240.0;
+const MENU_ITEM_HEIGHT: f32 = 30.0;
+const MENU_LABEL_LEFT: f32 = 36.0;
+const MENU_SHORTCUT_RIGHT: f32 = 12.0;
 
 fn menu_item_colors(ui: &egui::Ui, hovered: bool, focused: bool, enabled: bool) -> (Color32, Color32) {
     let visuals = ui.visuals();
@@ -42,11 +42,11 @@ fn menu_item_colors(ui: &egui::Ui, hovered: bool, focused: bool, enabled: bool) 
     (bg, fg)
 }
 
-fn shortcut_width(ui: &egui::Ui, shortcut: &str) -> f32 {
+fn shortcut_width(ui: &mut egui::Ui, shortcut: &str) -> f32 {
     ui.painter().layout_no_wrap(shortcut.to_owned(), FontId::proportional(text_size(ui, -3.0)), ui.visuals().text_color()).size().x
 }
 
-fn draw_menu_label(ui: &egui::Ui, rect: Rect, label: &str, left: f32, right: f32, color: Color32) {
+fn draw_menu_label(ui: &mut egui::Ui, rect: Rect, label: &str, left: f32, right: f32, color: Color32) {
     let width = (rect.right() - right - left).max(0.0);
     let mut job = egui::text::LayoutJob::simple_singleline(
         label.to_owned(), FontId::proportional(text_size(ui, -1.0)), color,
@@ -93,22 +93,19 @@ pub(crate) fn menu_submenu_icon(ui: &mut egui::Ui, label: &str, icon: Icon,
     content: impl FnOnce(&mut egui::Ui)) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let button = egui::Button::new(egui::RichText::new(label).size(text_size(ui, -1.0)))
-            .min_size(Vec2::new(MENU_ITEM_WIDTH - MENU_LABEL_LEFT, MENU_ITEM_HEIGHT))
-            .corner_radius(6.0);
         ui.horizontal(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(Vec2::new(MENU_LABEL_LEFT, MENU_ITEM_HEIGHT), Sense::hover());
-            draw_icon(ui, Pos2::new(icon_rect.left() + 16.0, icon_rect.center().y), icon,
-                ui.visuals().text_color());
-            ui.scope(|ui| {
-                ui.spacing_mut().button_padding.x = 0.0;
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                egui::containers::menu::MenuButton::from_button(button).ui(ui, content);
-            });
+            draw_icon(ui, Pos2::new(icon_rect.left() + 16.0, icon_rect.center().y), icon, ui.visuals().text_color());
+            let button = egui::Button::new(egui::RichText::new("").size(text_size(ui, -1.0)))
+                .min_size(Vec2::new(MENU_ITEM_WIDTH - MENU_LABEL_LEFT, MENU_ITEM_HEIGHT))
+                .right_text(egui::containers::menu::SubMenuButton::arrow_atom(None))
+                .corner_radius(6.0);
+            let response = egui::containers::menu::SubMenuButton::from_button(button).ui(ui, content).0;
+            let (_, foreground) = menu_item_colors(ui, response.hovered(), response.has_focus(), true);
+            draw_menu_label(ui, response.rect, label, response.rect.left(), 24.0, foreground);
         });
     });
 }
-
 pub(crate) fn menu_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str, shortcut: Option<&str>) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(MENU_ITEM_WIDTH, MENU_ITEM_HEIGHT), egui::Sense::click());
     let focused = response.has_focus();

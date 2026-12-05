@@ -17,8 +17,6 @@ pub(crate) struct Palette {
     field: Color32,
     active: Color32,
     pub(crate) strong_border: Color32,
-    menu: Color32,
-    menu_border: Color32,
     pub(crate) danger: Color32,
     pub(crate) danger_button_fill: Color32,
     pub(crate) danger_button_text: Color32,
@@ -47,26 +45,26 @@ pub(crate) fn palette_for_context(ctx: &egui::Context) -> Palette {
 
 pub(crate) fn palette(theme: Theme) -> Palette {
     let (chrome, panel, editor, field, active, hover, border, strong_border, text, muted,
-        accent, menu, menu_border, danger, danger_button_fill, danger_button_text,
+        accent, danger, danger_button_fill, danger_button_text,
         primary_fill, primary_text, warning) = match theme {
         Theme::Dark => (
             0x181818, 0x181818, 0x1f1f1f, 0x313131, 0x04395e, 0x2a2d2e, 0x2b2b2b,
-            0x3c3c3c, 0xe6e6e6, 0xb0b0b0, 0x0078d4, 0x202020, 0x3f3f3f, 0xf85149,
+            0x3c3c3c, 0xe6e6e6, 0xb0b0b0, 0x0078d4, 0xf85149,
             0xa61b1b, 0xffffff, 0x0078d4, 0xffffff, 0xcca700,
         ),
         Theme::Light => (
             0xf8f8f8, 0xf8f8f8, 0xffffff, 0xffffff, 0xe8e8e8, 0xf2f2f2, 0xe5e5e5,
-            0xcecece, 0x3b3b3b, 0x616161, 0x005fb8, 0xffffff, 0xd6d6d6, 0xcd3131,
+            0xcecece, 0x3b3b3b, 0x616161, 0x005fb8, 0xcd3131,
             0xa61b1b, 0xffffff, 0x005fb8, 0xffffff, 0x805900,
         ),
         Theme::SerialxDark => (
             0x0f1116, 0x0e1015, 0x0b0d11, 0x13161c, 0x34365e, 0x181b23, 0x1f232c,
-            0x252a34, 0xb2b8c4, 0x767d8c, 0x8b87ff, 0x171b22, 0x2b313c, 0xef8a83,
+            0x252a34, 0xb2b8c4, 0x767d8c, 0x8b87ff, 0xef8a83,
             0xa61b1b, 0xffffff, 0x8b87ff, 0x11131b, 0xe0b070,
         ),
         Theme::SerialxLight => (
             0xf4f4f2, 0xfbfbf9, 0xffffff, 0xffffff, 0xe7e7e2, 0xf0f0ec, 0xe4e4e0,
-            0xdededa, 0x3b3b42, 0x86868f, 0x5b57d8, 0xffffff, 0xdededa, 0xc24130,
+            0xdededa, 0x3b3b42, 0x86868f, 0x5b57d8, 0xc24130,
             0xa61b1b, 0xffffff, 0x5b57d8, 0xffffff, 0x755000,
         ),
     };
@@ -91,8 +89,6 @@ pub(crate) fn palette(theme: Theme) -> Palette {
         field: color(field),
         active: color(active),
         strong_border: color(strong_border),
-        menu: color(menu),
-        menu_border: color(menu_border),
         danger: color(danger),
         danger_button_fill: color(danger_button_fill),
         danger_button_text: color(danger_button_text),
@@ -112,15 +108,15 @@ pub(crate) fn terminal_theme(theme: Theme) -> egui_xterm::Theme {
             0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
             0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xe5e5e5,
         ]),
-        Theme::Light => (0xffffff, 0x3b3b3b, 0x005fb8, 0xadd6ff, [
+        Theme::Light => (0xffffff, 0x252525, 0x005fb8, 0xadd6ff, [
             0x000000, 0xcd3131, 0x107c10, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555,
             0x666666, 0xcd3131, 0x14ce14, 0xb5ba00, 0x0451a5, 0xbc05bc, 0x0598bc, 0xa5a5a5,
         ]),
-        Theme::SerialxDark => (0x0b0d11, 0xb2b8c4, 0x8b87ff, 0x34365e, [
+        Theme::SerialxDark => (0x0b0d11, 0xc5cbd6, 0x8b87ff, 0x34365e, [
             0x1b1f27, 0xef8a83, 0x4fc38a, 0xe0b070, 0x7aa2f7, 0xc792ea, 0x5fd1d8, 0xb2b8c4,
             0x767d8c, 0xff9f98, 0x6ee0a2, 0xf0c88a, 0x99b8ff, 0xd8aaff, 0x7fe6ec, 0xedf0f5,
         ]),
-        Theme::SerialxLight => (0xffffff, 0x3b3b42, 0x5b57d8, 0xc4c2f2, [
+        Theme::SerialxLight => (0xffffff, 0x292930, 0x5b57d8, 0xc4c2f2, [
             0x17171b, 0xcb4b40, 0x2f8a5b, 0xa8730f, 0x2f6fd6, 0x8e44ad, 0x1a8a96, 0x3b3b42,
             0x86868f, 0xe0665b, 0x3aa66f, 0xc08a2a, 0x4f89e8, 0xa85ec8, 0x2aa3b1, 0x5c5c66,
         ]),
@@ -141,10 +137,12 @@ pub(crate) fn apply_visuals(ctx: &egui::Context, theme: Theme, font_size: u8) {
         Theme::Light | Theme::SerialxLight => (egui::Theme::Light, egui::Visuals::light()),
         Theme::Dark | Theme::SerialxDark => (egui::Theme::Dark, egui::Visuals::dark()),
     };
+    // Rasterize glyphs at whole-pixel origins to keep small text sharp.
+    visuals.text_options.subpixel_binning = false;
     visuals.panel_fill = colors.panel;
     visuals.window_fill = colors.panel;
     visuals.window_stroke = Stroke::new(1.0, colors.strong_border);
-    visuals.window_corner_radius = 12.into();
+    visuals.window_corner_radius = 10.into();
     visuals.menu_corner_radius = 5.into();
     visuals.extreme_bg_color = colors.field;
     visuals.faint_bg_color = colors.editor;
