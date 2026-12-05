@@ -126,7 +126,7 @@ impl NativeSenderPanel {
         let compact = can_compact && !self.expanded;
         let ctx = ui.ctx().clone();
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 3.0);
             let narrow = ui.available_width() < 620.0;
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), chrome::HEADER_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -147,7 +147,7 @@ impl NativeSenderPanel {
                     ui.label(t("Targets"));
                     self.target_picker(ui, sessions);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                chrome::footer_row(ui, |ui| {
                     if can_compact && chrome::quick_icon(ui, if compact { Icon::Up } else { Icon::Down },
                         if compact { t("Expand Sender") } else { t("Collapse Sender") }, true).clicked() {
                         self.expanded = compact;
@@ -399,7 +399,7 @@ impl NativeSenderPanel {
         };
         let toggle = chrome::select_toggle(ui, &label, 152.0).on_hover_text(tooltip);
         egui::Popup::from_toggle_button_response(&toggle).show(|ui| {
-            ui.set_width(208.0);
+            ui.set_width(240.0);
             let count = sessions.iter().filter(|session| takes_input(session)).count();
             if menu_radio(ui, matches!(self.targets, Targets::Current), chrome::tr(ui.ctx(), "Current session")).clicked() {
                 self.targets = Targets::Current;
@@ -446,6 +446,8 @@ impl NativeSenderPanel {
         let mut run = submit && can_send && !running;
         let placeholder = format!("{} ({})；{}", t("Type a command"), ending_label(self.draft.ending), t("Shift+Enter adds a line"));
         let narrow = ui.available_width() < 620.0;
+        let old_spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 3.0);
         let text = if narrow {
             ui.horizontal(|ui| {
                 ui.label(t("Targets"));
@@ -453,17 +455,21 @@ impl NativeSenderPanel {
             });
             let text = ui.horizontal(|ui| {
                 let width = (ui.available_width() - 72.0).max(160.0);
-                let text = ui.add(egui::TextEdit::multiline(&mut self.draft.text).id(text_id)
-                    .font(egui::TextStyle::Monospace).desired_rows(1).desired_width(width)
-                    .hint_text(placeholder)
-                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)));
-                if chrome::action(ui, Icon::Close, t("Clear command"), !self.draft.text.is_empty()).clicked() {
-                    self.draft.text.clear();
-                    text.request_focus();
-                }
-                if running {
-                    if chrome::action(ui, Icon::DebugStop, t("Stop sending"), true).clicked() { actions.push(NativeSenderAction::Stop); }
-                } else if chrome::action(ui, Icon::RunCompact, t("Run"), can_send).clicked() { run = true; }
+                let text = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 46.0),
+                    egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let text = ui.add(egui::TextEdit::multiline(&mut self.draft.text).id(text_id)
+                        .font(egui::TextStyle::Monospace).desired_rows(1).desired_width(width).align(egui::Align2::LEFT_CENTER)
+                        .hint_text(placeholder)
+                        .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)));
+                    if chrome::action(ui, Icon::Close, t("Clear command"), !self.draft.text.is_empty()).clicked() {
+                        self.draft.text.clear();
+                        text.request_focus();
+                    }
+                    if running {
+                        if chrome::action(ui, Icon::DebugStop, t("Stop sending"), true).clicked() { actions.push(NativeSenderAction::Stop); }
+                    } else if chrome::action(ui, Icon::RunCompact, t("Run"), can_send).clicked() { run = true; }
+                    text
+                }).inner;
                 text
             }).inner;
             ui.horizontal_wrapped(|ui| {
@@ -473,7 +479,7 @@ impl NativeSenderPanel {
                     egui::Button::new(if editing { t("Update") } else { t("Save") }));
                 let mut picked: Option<CommandScope> = None;
                 egui::Popup::from_toggle_button_response(&save).show(|ui| {
-                    ui.set_width(208.0);
+                    ui.set_width(240.0);
                     ui.label(chrome::tr(ui.ctx(), if editing { "Update and list under" } else { "Save and list under" }));
                     egui::ScrollArea::vertical().id_salt("sender-save-scope-list")
                         .max_height(bounded_popup_height(ui, 260.0)).show(ui, |ui| {
@@ -492,10 +498,11 @@ impl NativeSenderPanel {
             });
             text
         } else {
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 400.0).max(160.0);
+            let width = (ui.available_width() - 400.0).max(160.0);
+            let text = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 46.0),
+                egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let text = ui.add(egui::TextEdit::multiline(&mut self.draft.text).id(text_id)
-                    .font(egui::TextStyle::Monospace).desired_rows(1).desired_width(width)
+                    .font(egui::TextStyle::Monospace).desired_rows(1).desired_width(width).align(egui::Align2::LEFT_CENTER)
                     .hint_text(placeholder)
                     .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)));
                 if chrome::action(ui, Icon::Close, t("Clear command"), !self.draft.text.is_empty()).clicked() {
@@ -513,7 +520,7 @@ impl NativeSenderPanel {
                     egui::Button::new(if editing { t("Update") } else { t("Save") }));
                 let mut picked: Option<CommandScope> = None;
                 egui::Popup::from_toggle_button_response(&save).show(|ui| {
-                    ui.set_width(208.0);
+                    ui.set_width(240.0);
                     ui.label(chrome::tr(ui.ctx(), if editing { "Update and list under" } else { "Save and list under" }));
                     egui::ScrollArea::vertical().id_salt("sender-save-scope-list")
                         .max_height(bounded_popup_height(ui, 260.0)).show(ui, |ui| {
@@ -530,8 +537,10 @@ impl NativeSenderPanel {
                 }
                 if editing && ui.button(t("Cancel edit")).clicked() { self.cancel_edit(); }
                 text
-            }).inner
+            }).inner;
+            text
         };
+        ui.spacing_mut().item_spacing = old_spacing;
         if std::mem::take(&mut self.focus_composer) { text.request_focus(); }
         if run {
             if let Some(action) = make_send(&self.draft.text, self.draft.ending, &ids, self.repeat_count) {

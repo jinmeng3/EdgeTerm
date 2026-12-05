@@ -776,7 +776,7 @@ impl TmuxWorkspace {
         let mut switch = None;
         ui.horizontal(|ui| {
             ui.weak("tmux");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            crate::native_panel_style::footer_row(ui, |ui| {
                 let detach_hint = tmux_text(ui.ctx(), "Detach (programs keep running)", "分离（程序将继续运行）");
                 let close_hint = tmux_text(ui.ctx(), "Close Pane (terminates its program)", "关闭窗格（终止其中运行的程序）");
                 if ui.add_enabled(self.connected, egui::Button::new("Detach")).on_hover_text(detach_hint).clicked() {
@@ -920,14 +920,15 @@ impl TmuxWorkspace {
         let Some(pane) = self.close_pane else { return };
         let id = ui.make_persistent_id("tmux-close-pane");
         let modal = egui::Modal::new(id).show(ui.ctx(), |ui| {
-            ui.set_width(340.0);
+            crate::native_panel_style::dialog_shell(ui);
+            ui.set_width((ui.ctx().content_rect().width() - ui.spacing().window_margin.sum().x).clamp(1.0, 340.0));
             let heading = tmux_text(ui.ctx(), "Close Pane", "关闭窗格");
             let consequence = tmux_text(ui.ctx(), "Closing this pane terminates its program. Detach keeps all programs running.", "关闭此窗格会终止其中运行的程序。分离会让所有程序继续运行。");
             ui.heading(heading);
             ui.label(format!("{} %{pane}", tmux_text(ui.ctx(), "Close pane", "关闭窗格")));
             ui.weak(consequence);
             ui.add_space(8.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            crate::native_panel_style::footer_row(ui, |ui| {
                 let close_label = tmux_text(ui.ctx(), "Close Pane", "关闭窗格");
                 let cancel_label = tmux_text(ui.ctx(), "Cancel", "取消");
                 let close = crate::native_panel_style::danger_button(ui, close_label, true);

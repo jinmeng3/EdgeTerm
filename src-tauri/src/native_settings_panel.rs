@@ -19,7 +19,7 @@ impl NativeSettingsPanel {
         let zh = preferences.language.starts_with("zh");
         let tr = |en: &'static str, cn: &'static str| if zh { cn } else { en };
         egui::ScrollArea::vertical()
-            .max_height((ui.ctx().content_rect().height() - 120.0).max(100.0))
+            .max_height((ui.available_height() - 60.0).max(40.0))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 section_heading(ui, tr("Interface", "界面"));
@@ -53,14 +53,28 @@ impl NativeSettingsPanel {
                     });
                 });
             });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let primary = crate::native_panel_style::primary(ui, tr("Apply", "应用"), true).clicked();
-            let cancel = ui.add_sized(egui::vec2(78.0, 28.0), egui::Button::new(tr("Cancel", "取消"))).clicked();
-            let reset = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0),
-                egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Button::new(tr("Reset Defaults", "恢复默认值")))
-            }).inner.clicked();
-            if primary { Some(SettingsAction::Save(preferences.clone())) }
+        let (primary, cancel, reset) = if ui.available_width() < 360.0 {
+            ui.vertical(|ui| {
+                let reset = ui.button(tr("Reset Defaults", "恢复默认值")).clicked();
+                let (primary, cancel) = crate::native_panel_style::footer_row(ui, |ui| {
+                    let primary = crate::native_panel_style::primary(ui, tr("Apply", "应用"), true).clicked();
+                    let cancel = ui.add_sized(egui::vec2(78.0, 28.0), egui::Button::new(tr("Cancel", "取消"))).clicked();
+                    (primary, cancel)
+                }).inner;
+                (primary, cancel, reset)
+            }).inner
+        } else {
+            crate::native_panel_style::footer_row(ui, |ui| {
+                let primary = crate::native_panel_style::primary(ui, tr("Apply", "应用"), true).clicked();
+                let cancel = ui.add_sized(egui::vec2(78.0, 28.0), egui::Button::new(tr("Cancel", "取消"))).clicked();
+                let reset = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Button::new(tr("Reset Defaults", "恢复默认值")))
+                }).inner.clicked();
+                (primary, cancel, reset)
+            }).inner
+        };
+        if primary { Some(SettingsAction::Save(preferences.clone())) }
             else if cancel { Some(SettingsAction::Cancel) }
             else if reset {
                 let defaults = NativePreferences::default();
@@ -74,7 +88,6 @@ impl NativeSettingsPanel {
                 preferences.cursor_blink = defaults.cursor_blink;
                 None
             } else { None }
-        }).inner
     }
 }
 
@@ -136,7 +149,7 @@ fn setting_row(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui)) 
 }
 
 fn pixels(ui: &mut Ui, value: &mut u8, range: std::ops::RangeInclusive<u8>) {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    crate::native_panel_style::footer_row(ui, |ui| {
         ui.weak("px");
         ui.add_space(2.0);
         ui.add_sized(egui::vec2(48.0, 24.0), egui::DragValue::new(value).range(range.clone()).fixed_decimals(0));

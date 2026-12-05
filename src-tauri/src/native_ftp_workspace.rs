@@ -196,7 +196,8 @@ impl FtpWorkspace {
         });
         if let Some((plan, message, merge)) = self.confirmation.take() {
             let dialog = egui::Modal::new(ui.make_persistent_id("ftp-transfer-confirmation")).show(ui.ctx(), |ui| {
-                ui.set_width(420.0);
+                chrome::dialog_shell(ui);
+                ui.set_width(ui.available_width().min(420.0));
                 ui.heading(match plan.direction {
                     TransferDirection::Upload => label("Upload", "上传"),
                     TransferDirection::Download => label("Download", "下载"),
@@ -208,7 +209,7 @@ impl FtpWorkspace {
                     ui.add(egui::Label::new(message.as_str()).wrap());
                 });
                 ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                chrome::footer_row(ui, |ui| {
                     let action_label = if merge {
                         label("Merge folders", "合并文件夹")
                     } else {
@@ -437,7 +438,8 @@ impl Browser {
             };
             let path = self.path().to_owned();
             let dialog = egui::Modal::new(ui.make_persistent_id("file-operation")).show(ui.ctx(), |ui| {
-                ui.set_width(420.0);
+                chrome::dialog_shell(ui);
+                ui.set_width(ui.available_width().min(420.0));
                 ui.heading(title);
                 let (valid, submit_enter) = egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.weak(label("Location", "位置"));
@@ -468,7 +470,7 @@ impl Browser {
                         }
                 }).inner;
                 ui.add_space(8.0);
-                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                 chrome::footer_row(ui, |ui| {
                      let submit = if matches!(&edit, Edit::Delete(..)) {
                          chrome::danger_button(ui, title, valid).clicked()
                      } else {

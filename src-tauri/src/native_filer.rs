@@ -131,7 +131,7 @@ impl FilerTransfer {
         let mut cancelled = false;
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            chrome::footer_row(ui, |ui| {
                 if running && self.cancellable {
                     cancelled = chrome::action(ui, Icon::Close, chrome::tr(ui.ctx(), "Cancel transfer"), true).clicked();
                 }
@@ -160,7 +160,7 @@ impl FilerTransfer {
                 bytes.push_str(&format_bytes(self.total));
             }
             ui.small(bytes);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            chrome::footer_row(ui, |ui| {
                 ui.small(format!("{}/s", format_bytes(self.bytes_per_second)))
                     .on_hover_text(if chinese { "传输速度" } else { "Transfer speed" });
             });
@@ -622,8 +622,9 @@ impl NativeFilerPanel {
                 NameDialogKind::Rename => (t("Rename"), t("Rename")),
             };
             let modal = egui::Modal::new(egui::Id::unique("native-filer-name-dialog")).show(ui.ctx(), |ui| {
+                crate::native_panel_style::dialog_shell(ui);
                 ui.heading(title);
-                ui.set_width(420.0);
+                ui.set_width(ui.available_width().min(420.0));
                 let (valid, submit_enter) = egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.weak(t("Location"));
                     ui.add(egui::Label::new(current_path).wrap());
@@ -645,8 +646,8 @@ impl NativeFilerPanel {
                     }
                     (valid, entry.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 }).inner;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let submit = chrome::primary(ui, verb, valid).clicked() || submit_enter;
+                chrome::footer_row(ui, |ui| {
+                    let submit = chrome::primary(ui, verb, valid).clicked() || (valid && submit_enter);
                     if submit { Some(true) }
                     else if chrome::secondary_button(ui, t("Cancel"), true).clicked() { Some(false) }
                     else { None }

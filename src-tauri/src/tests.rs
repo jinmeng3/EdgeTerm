@@ -2408,3 +2408,20 @@ fn import_modal_width_respects_narrow_viewports() {
     assert_eq!(crate::native_app::import_modal_width(900.0), 620.0);
     assert_eq!(crate::native_app::import_modal_width(20.0), 1.0);
 }
+
+#[test]
+fn footer_row_keeps_interaction_height() {
+    eframe::egui::__run_test_ui(|ui| {
+        let mut child = ui.new_child(eframe::egui::UiBuilder::new().max_rect(
+            eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(560.0, 671.0))));
+        child.label("a");
+        child.separator();
+        let before = child.min_rect().height();
+        crate::native_panel_style::footer_row(&mut child, |ui| { ui.weak("Enter to confirm"); });
+        let after = child.min_rect().height();
+        assert!(after > before, "the footer is laid out at all");
+        assert!(after < before + 80.0, "the footer row must not fill the remaining 671 px, got {after}");
+        assert!(child.available_height() > 600.0, "the remaining space stays available");
+    });
+}
+

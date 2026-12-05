@@ -275,6 +275,8 @@ pub(crate) enum Icon {
     Download,
     Sort,
     Trash,
+    Check,
+    Alert,
     Close,
     Edit,
     Clock,
@@ -283,7 +285,6 @@ pub(crate) enum Icon {
     Terminal,
     CircuitBoard,
     Info,
-    Record,
     RunCompact,
     DebugStop,
     Watch,
@@ -377,7 +378,7 @@ pub(crate) fn empty(ui: &mut Ui, message: &str) {
 
 fn sized_button(ui: &mut Ui, label: &str, enabled: bool, fill: Color32, foreground: Color32, stroke: Color32) -> Response {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(text_size(ui, 0.0)), foreground);
-    let size = egui::vec2((galley.size().x + 20.0).max(68.0), 28.0);
+    let size = egui::vec2((galley.size().x + 28.0).max(68.0), 30.0);
     let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let visuals = ui.visuals();
     let fill = if enabled { fill } else { visuals.faint_bg_color };
@@ -405,6 +406,23 @@ pub(crate) fn danger_button(ui: &mut Ui, label: &str, enabled: bool) -> Response
 pub(crate) fn secondary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let visuals = ui.visuals();
     sized_button(ui, label, enabled, visuals.widgets.inactive.weak_bg_fill, visuals.text_color(), visuals.widgets.inactive.bg_stroke.color)
+}
+
+/// Apply the shared dialog content rhythm used by native modal surfaces.
+pub(crate) fn dialog_shell(ui: &mut Ui) {
+    let spacing = ui.spacing_mut();
+    spacing.item_spacing = egui::vec2(8.0, 10.0);
+    spacing.interact_size.y = 30.0;
+}
+
+/// A right-aligned footer row that keeps the height of its contents.
+///
+/// A bare `ui.with_layout(right_to_left(Align::Center))` in a top-down UI stretches to the
+/// whole remaining height; inside an auto-sized modal that height feeds back into the modal's
+/// size and the dialog grows every frame. The surrounding `ui.horizontal` bounds the child to
+/// the interaction height, so the row stays as tall as its buttons.
+pub(crate) fn footer_row<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_contents)).inner
 }
 
 /// A small bordered text button for the Sender's one-row quick bar.
@@ -461,14 +479,21 @@ pub(crate) fn select_toggle(ui: &mut Ui, label: &str, max_width: f32) -> Respons
 
 pub(crate) fn confirm(ctx: &egui::Context, id: &'static str, title: &str, target: &str, description: &str) -> Option<bool> {
     let modal = egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
-        ui.set_width(360.0);
+        dialog_shell(ui);
+        let viewport = ctx.content_rect();
+        ui.set_width((viewport.width() - 40.0).clamp(160.0, 460.0));
+        ui.set_max_height(viewport.height() * 0.86);
         ui.heading(title);
         ui.add_space(10.0);
-        ui.strong(target);
-        ui.add_space(6.0);
-        ui.weak(description);
+        egui::ScrollArea::vertical()
+            .max_height(viewport.height() * 0.58)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(target).strong()).wrap());
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(description).wrap());
+            });
         ui.add_space(16.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        footer_row(ui, |ui| {
             let delete = danger_button(ui, tr(ctx, "Delete"), true);
             ui.add_space(2.0);
             let cancel = secondary_button(ui, tr(ctx, "Cancel"), true);
@@ -593,6 +618,14 @@ fn draw_icon_scaled(ui: &Ui, center: Pos2, icon: Icon, color: Color32, scale: f3
             line((-1.5, -1.5), (-1.5, 3.5));
             line((1.5, -1.5), (1.5, 3.5));
         }
+        Icon::Check => {
+            painter.line(vec![p(-5.0, 0.0), p(-1.5, 3.5), p(5.5, -3.5)], Stroke::new(1.8 * scale, color));
+        }
+        Icon::Alert => {
+            let stroke = Stroke::new(1.8 * scale, color);
+            painter.line_segment([p(-4.0, -4.0), p(4.0, 4.0)], stroke);
+            painter.line_segment([p(-4.0, 4.0), p(4.0, -4.0)], stroke);
+        }
         Icon::Close => {
             line((-4.5, -4.5), (4.5, 4.5));
             line((4.5, -4.5), (-4.5, 4.5));
@@ -624,9 +657,6 @@ fn draw_icon_scaled(ui: &Ui, center: Pos2, icon: Icon, color: Color32, scale: f3
             painter.circle_stroke(center, 5.8 * scale, stroke);
             painter.circle_filled(p(0.0, -2.5), 0.75 * scale, color);
             line((0.0, 0.0), (0.0, 3.5));
-        }
-        Icon::Record => {
-            painter.circle_filled(center, 5.5 * scale, color);
         }
         Icon::FolderOpen => {
             path(&[(-6.0, -4.5), (-6.0, 4.0), (-4.5, 5.0), (4.5, 5.0), (6.0, -1.0), (-1.0, -1.0), (-2.0, -3.0), (-6.0, -3.0)]);

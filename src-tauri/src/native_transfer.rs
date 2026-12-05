@@ -179,20 +179,24 @@ impl NativeApp {
         if transfers.is_empty() { return; }
         transfers.sort_by(|left, right| left.0.cmp(&right.0));
         let mut cancel = None;
+        let viewport = ctx.content_rect();
+        let max_list_height = (viewport.height() * 0.62).min(320.0);
         egui::Window::new(if use_zh { "文件传输" } else { "File transfers" })
             .collapsible(false)
-            .default_width(400.0)
+            .default_width((400.0_f32).min((viewport.width() - 32.0).max(180.0)))
+            .max_width((viewport.width() - 32.0).max(180.0))
+            .max_height(viewport.height() * 0.78)
             .anchor(egui::Align2::LEFT_BOTTOM, [16.0, -36.0])
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(320.0)
+                    .max_height(max_list_height)
                     .show(ui, |ui| {
                         for (id, name, transferred, total, is_xmodem, can_cancel) in &transfers {
                             let session_name = self.terminals.get(id).map_or(id.as_str(), |terminal| terminal.info.name.as_str());
                             ui.group(|ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.strong(name);
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    crate::native_panel_style::footer_row(ui, |ui| {
                                         if ui.add_enabled(*can_cancel, egui::Button::new(if use_zh { "取消传输" } else { "Cancel transfer" })).clicked() {
                                             cancel = Some((id.clone(), *is_xmodem));
                                         }
