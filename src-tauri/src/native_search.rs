@@ -141,7 +141,7 @@ impl TerminalSearch {
             .constrain_to(rect).show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(5)).show(ui, |ui| {
                     ui.set_width((width - 12.0).max(0.0));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let active = ctx.memory(|memory| memory.has_focus(query_id));
                         let was_active = ctx.memory(|memory| memory.had_focus_last_frame(query_id));
@@ -161,7 +161,7 @@ impl TerminalSearch {
                             });
                         }
                         let mut field = egui::TextEdit::singleline(&mut self.text).id(query_id)
-                            .return_key(None).desired_width((width - 54.0).clamp(64.0, 190.0))
+                            .return_key(None).desired_width((width - 40.0).clamp(0.0, 190.0))
                             .hint_text(t("Find")).show(ui);
                         if std::mem::take(&mut self.focus) {
                             field.response.request_focus();

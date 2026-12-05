@@ -51,16 +51,206 @@ pub fn local_shell_cwd(
     Err(last_error)
 }
 
-/// Windows keeps a process's working directory in its PEB, which takes a
-/// process-memory read to get at; not attempted yet.
 #[cfg(windows)]
 pub fn local_shell_cwd(
     _master: &dyn portable_pty::MasterPty,
-    _child: &dyn portable_pty::Child,
+    child: &dyn portable_pty::Child,
 ) -> Result<String> {
-    Err(AppError::new(
-        "reading a shell's working directory is not supported on Windows yet",
-    ))
+    let pid = child
+        .process_id()
+        .ok_or_else(|| AppError::new("the shell has no process to inspect"))?;
+    process_cwd(pid)
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct WindowsCurrentDirectory {
+    dos_path: windows_sys::Win32::Foundation::UNICODE_STRING,
+    _handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WindowsProcessParametersPrefix {
+    _reserved1: [u8; 16],
+    _reserved2: [usize; 5],
+    current_directory: WindowsCurrentDirectory,
+}
+
+#[cfg(windows)]
+fn read_process_value<T: Copy>(
+    process: windows_sys::Win32::Foundation::HANDLE,
+    pid: u32,
+    address: *const std::ffi::c_void,
+) -> Result<T> {
+    use std::mem::{size_of, MaybeUninit};
+
+    let size = size_of::<T>();
+    let mut value = MaybeUninit::<T>::uninit();
+    let mut bytes_read = 0usize;
+    let read = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            process,
+            address,
+            value.as_mut_ptr().cast(),
+            size,
+            &mut bytes_read,
+        )
+    };
+    if read == 0 {
+        return Err(AppError::new(format!(
+            "cannot read the working directory of process {pid}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if bytes_read != size {
+        return Err(AppError::new(format!(
+            "cannot read the working directory of process {pid}: read {bytes_read} of {size} bytes"
+        )));
+    }
+    // SAFETY: ReadProcessMemory reported that it filled the entire value.
+    Ok(unsafe { value.assume_init() })
+}
+
+// shortcut: inspect the shell process, not nested foreground children; add Windows job tracking if required.
+#[cfg(windows)]
+pub fn process_cwd(pid: u32) -> Result<String> {
+    use std::mem::{size_of, MaybeUninit};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, IsWow64Process, OpenProcess, PEB, PROCESS_BASIC_INFORMATION,
+        PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    };
+
+    let raw_process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    if raw_process.is_null() {
+        return Err(AppError::new(format!(
+            "cannot open process {pid} to read its working directory: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let owned_process = unsafe { OwnedHandle::from_raw_handle(raw_process) };
+    let process = owned_process.as_raw_handle();
+
+    let mut process_wow64 = 0;
+    let mut current_wow64 = 0;
+    if unsafe { IsWow64Process(process, &mut process_wow64) } == 0
+        || unsafe { IsWow64Process(GetCurrentProcess(), &mut current_wow64) } == 0
+    {
+        return Err(AppError::new(format!(
+            "cannot determine the architecture of process {pid}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if process_wow64 != current_wow64 {
+        return Err(AppError::new(format!(
+            "cannot read the working directory of process {pid}: different process architecture"
+        )));
+    }
+
+    let mut info = MaybeUninit::<PROCESS_BASIC_INFORMATION>::uninit();
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            ProcessBasicInformation,
+            info.as_mut_ptr().cast(),
+            size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return Err(AppError::new(format!(
+            "cannot query process {pid} working directory: NTSTATUS 0x{:08X}",
+            status as u32
+        )));
+    }
+    // SAFETY: NtQueryInformationProcess succeeded for PROCESS_BASIC_INFORMATION.
+    let info = unsafe { info.assume_init() };
+    if info.PebBaseAddress.is_null() {
+        return Err(AppError::new(format!(
+            "process {pid} has no PEB to read its working directory"
+        )));
+    }
+
+    let peb: PEB = read_process_value(process, pid, info.PebBaseAddress.cast())?;
+    if peb.ProcessParameters.is_null() {
+        return Err(AppError::new(format!(
+            "process {pid} has no parameters to read its working directory"
+        )));
+    }
+    // The generated RTL_USER_PROCESS_PARAMETERS binding hides CurrentDirectory in Reserved2.
+    let parameters: WindowsProcessParametersPrefix =
+        read_process_value(process, pid, peb.ProcessParameters.cast())?;
+    let path = parameters.current_directory.dos_path;
+    let byte_len = usize::from(path.Length);
+    if path.Buffer.is_null()
+        || byte_len == 0
+        || byte_len > usize::from(path.MaximumLength)
+        || byte_len % size_of::<u16>() != 0
+    {
+        return Err(AppError::new(format!(
+            "process {pid} has an invalid current directory"
+        )));
+    }
+
+    let mut utf16 = vec![0u16; byte_len / size_of::<u16>()];
+    let mut bytes_read = 0usize;
+    let read = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            process,
+            path.Buffer.cast(),
+            utf16.as_mut_ptr().cast(),
+            byte_len,
+            &mut bytes_read,
+        )
+    };
+    if read == 0 {
+        return Err(AppError::new(format!(
+            "cannot read the working directory of process {pid}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if bytes_read != byte_len {
+        return Err(AppError::new(format!(
+            "cannot read the working directory of process {pid}: read {bytes_read} of {byte_len} bytes"
+        )));
+    }
+    String::from_utf16(&utf16).map_err(|error| {
+        AppError::new(format!(
+            "cannot decode the working directory of process {pid}: {error}"
+        ))
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn process_cwd_reads_child_shell_directory() {
+    use std::process::{Command, Stdio};
+
+    let dir = std::env::temp_dir().join(format!("edgeterm-cwd-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create cwd test directory");
+    let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+    let mut child = Command::new(shell)
+        .args(["/d", "/q"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cmd.exe");
+
+    let cwd = process_cwd(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    let actual = std::path::PathBuf::from(cwd.expect("read child shell directory"));
+    let expected = dir.clone();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        actual.components().collect::<std::path::PathBuf>(),
+        expected.components().collect::<std::path::PathBuf>()
+    );
 }
 
 /// The working directory of a process of the current user.
