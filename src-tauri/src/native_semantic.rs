@@ -1205,7 +1205,8 @@ impl SemanticColors {
                             }
                         }
                     }
-                    Shape::Mesh(mesh) if mesh.texture_id == TextureId::default()
+                    Shape::Mesh(mesh) if (mesh.texture_id == TextureId::default()
+                        || mesh.texture_id == TextureId::LCD_FONT_ATLAS)
                         && mesh.vertices.first().is_some_and(|v| v.uv != WHITE_UV) => {
                         glyphs = Some(index);
                         break;
@@ -1487,7 +1488,8 @@ fn paint_glyphs(
                     let mut rect = grid.columns(row, start..col);
                     rect.max.y -= thickness;
                     rect.min.y = rect.max.y - thickness;
-                    styled.get_or_insert_with(|| mesh.clone()).add_colored_rect(rect, current);
+                    styled.get_or_insert_with(|| mesh.clone())
+                        .add_rect_with_uv(rect, [WHITE_UV, WHITE_UV].into(), current);
                 }
                 current_ink = ink;
                 start = col;
@@ -1522,5 +1524,31 @@ mod tests {
         terminal.advance(b"\x1b[1A\r\x1b[2K");
         colors.update(&terminal, ViewKey { damage: terminal.damage_epoch(), ..key });
         assert!(colors.matches.values().all(|line| line.output.band.is_none()));
+    }
+
+    #[test]
+    fn terminal_preserves_semantic_colors_and_underlines_with_lcd_text() {
+        let ctx = egui::Context::default();
+        let mut colors = SemanticColors::default();
+        let mut config = TerminalConfig {
+            lcd_subpixel: true,
+            theme: crate::native_theme::terminal_theme(Theme::Dark),
+            ..Default::default()
+        };
+        let input = egui_xterm::RingBufferInput::from_bytes(
+            b"https://example.com\r\n\x1b[38;2;255;100;40mANSI\x1b[0m\r\n",
+        );
+        let mut runtime = TerminalRuntime::with_config(input, config.clone());
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            colors.show(ui, &mut runtime, &mut config, Theme::Dark);
+        });
+        let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Mesh(mesh) if mesh.texture_id == TextureId::LCD_FONT_ATLAS => Some(mesh),
+            _ => None,
+        }).expect("terminal text mesh");
+        assert!(text.vertices.iter().any(|v| v.uv != WHITE_UV && v.color == SKY.color(false)));
+        assert!(text.vertices.iter().any(|v| v.uv == WHITE_UV && v.color == SKY.color(false)));
+        assert!(text.vertices.iter().any(|v| v.uv != WHITE_UV && v.color == Color32::from_rgb(255, 100, 40)));
+        output.drop_without_applying_deltas();
     }
 }
