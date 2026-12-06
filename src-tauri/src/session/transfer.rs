@@ -194,6 +194,14 @@ pub struct UploadPlan {
 /// at; symlinked directories are skipped so a link back to an ancestor can
 /// never turn the walk into an endless loop.
 pub fn plan_local_upload(local_root: &Path, remote_root: &str) -> Result<UploadPlan> {
+    plan_local_upload_with_limit(local_root, remote_root, super::PLAN_ENTRY_LIMIT)
+}
+
+fn plan_local_upload_with_limit(
+    local_root: &Path,
+    remote_root: &str,
+    limit: usize,
+) -> Result<UploadPlan> {
     let root_metadata = std::fs::metadata(local_root)?;
     if !root_metadata.is_dir() {
         return Err(AppError::new(format!(
@@ -214,6 +222,11 @@ pub fn plan_local_upload(local_root: &Path, remote_root: &str) -> Result<UploadP
         children.sort_by_key(|entry| entry.file_name());
 
         for child in children {
+            if plan.files.len().saturating_add(plan.directories.len()) >= limit {
+                return Err(AppError::new(format!(
+                    "local folder has more than {limit} files and folders to upload"
+                )));
+            }
             let name = child.file_name();
             let Some(name) = name.to_str() else {
                 return Err(AppError::new(format!(
@@ -349,8 +362,8 @@ impl CancelFlag {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_local_directory, plan_local_upload, safe_local_child, validate_local_file_target,
-        LocalDownloadTemp,
+        ensure_local_directory, plan_local_upload, plan_local_upload_with_limit, safe_local_child,
+        validate_local_file_target, LocalDownloadTemp,
     };
     use std::path::{Path, PathBuf};
 
@@ -514,6 +527,28 @@ mod tests {
         remotes.sort();
         assert_eq!(remotes, ["/up/alias.bin", "/up/real/data.bin"]);
         assert_eq!(plan.total, 20);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn upload_plans_above_the_entry_limit_are_refused() {
+        let dir = temp_dir("limit");
+        let source = dir.join("tree");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("a.bin"), b"a").unwrap();
+        std::fs::write(source.join("sub/b.bin"), b"b").unwrap();
+
+        // The plan holds the destination root plus one entry per file or folder.
+        let plan =
+            plan_local_upload_with_limit(&source, "/up", 4).expect("tree fits under the limit");
+        assert_eq!(plan.directories.len() + plan.files.len(), 4);
+
+        let error = plan_local_upload_with_limit(&source, "/up", 3).expect_err("refused");
+        assert!(
+            error.to_string().contains("more than 3 files and folders"),
+            "{error}"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

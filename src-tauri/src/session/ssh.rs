@@ -1528,6 +1528,12 @@ async fn download_directory(
     while let Some((remote_dir, local_dir)) = pending.pop() {
         cancel.check()?;
         for entry in sftp.read_dir(remote_dir.clone()).await? {
+            if directories.len().saturating_add(files.len()) >= super::PLAN_ENTRY_LIMIT {
+                return Err(AppError::new(format!(
+                    "remote folder has more than {} files and folders to download",
+                    super::PLAN_ENTRY_LIMIT
+                )));
+            }
             let name = entry.file_name();
             if matches!(name.as_str(), "." | "..") {
                 continue;

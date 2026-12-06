@@ -57,6 +57,14 @@ pub async fn zmodem_create_file(path: String) -> Result<()> {
 }
 
 pub async fn zmodem_write_chunk(path: String, offset: u64, data: String) -> Result<()> {
+    // Reject on the encoded length first: decoding a huge string only to throw
+    // it away would allocate exactly the memory this limit exists to prevent.
+    const MAX_ENCODED: usize = ZMODEM_FILE_CHUNK_SIZE.div_ceil(3) * 4;
+    if data.len() > MAX_ENCODED {
+        return Err(AppError::new(format!(
+            "ZMODEM write chunk exceeds {ZMODEM_FILE_CHUNK_SIZE} bytes"
+        )));
+    }
     let bytes = B64.decode(data).map_err(err)?;
     if bytes.len() > ZMODEM_FILE_CHUNK_SIZE {
         return Err(AppError::new(format!(
@@ -75,4 +83,18 @@ pub async fn zmodem_finish_file(path: String, size: u64) -> Result<()> {
     file.set_len(size).await?;
     file.sync_all().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_zmodem_chunk_is_refused_before_decoding() {
+        let oversized = "A".repeat(ZMODEM_FILE_CHUNK_SIZE.div_ceil(3) * 4 + 1);
+        let error = zmodem_write_chunk("unused".into(), 0, oversized)
+            .await
+            .expect_err("oversized chunk is refused");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
 }

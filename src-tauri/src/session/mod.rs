@@ -11,9 +11,11 @@ pub mod telnet;
 pub mod transfer;
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use encoding_rs::Encoding;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
@@ -37,16 +39,145 @@ pub enum SessionEvent {
     AuthPrompt(AuthPrompt),
 }
 
+/// Bytes of terminal output a session may leave waiting for the frontend.
+///
+/// The event channel is unbounded, so without this budget a session whose
+/// output outruns the UI would grow the process without limit. Producers wait
+/// here instead, which pushes the pressure back through the reader thread and,
+/// for a pseudo terminal, through its pipe to the program that is writing.
+const OUTPUT_BUDGET_TOTAL: usize = 32 * 1024 * 1024;
+const OUTPUT_BUDGET_PER_SESSION: usize = 4 * 1024 * 1024;
+/// A stalled frontend must not wedge a session forever: once this long passes,
+/// the producer sends anyway and the budget is over until the UI catches up.
+const OUTPUT_BUDGET_WAIT: Duration = Duration::from_secs(5);
+
+/// Entries a folder transfer or copy may plan before moving any bytes.
+///
+/// These plans hold every file and folder in memory before the first byte
+/// moves, so the plan itself is what would grow without bound on a huge tree.
+/// Refuse one at the limit with a message instead of exhausting memory.
+pub const PLAN_ENTRY_LIMIT: usize = 200_000;
+
+#[derive(Default)]
+struct OutputBudgetState {
+    total: usize,
+    sessions: HashMap<String, usize>,
+}
+
+/// Terminal output the frontend has been told about but has not consumed yet.
+///
+/// The sender reserves before queueing an output event and the frontend
+/// releases it once the bytes have been handled, so `reserve` is what turns a
+/// flood into backpressure.
+pub struct OutputBudget {
+    state: Mutex<OutputBudgetState>,
+    room: Condvar,
+}
+
+impl OutputBudget {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(OutputBudgetState::default()),
+            room: Condvar::new(),
+        }
+    }
+
+    /// Waits until `bytes` more output fits for `id`, then counts them as
+    /// waiting. Blocks the calling producer thread, never the UI.
+    pub fn reserve(&self, id: &str, bytes: usize) {
+        let mut state = self.state.lock();
+        let deadline = Instant::now() + OUTPUT_BUDGET_WAIT;
+        while !Self::fits(&state, id, bytes) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            self.room.wait_for(&mut state, deadline - now);
+        }
+        state.total = state.total.saturating_add(bytes);
+        *state.sessions.entry(id.to_owned()).or_default() += bytes;
+    }
+
+    /// Called by the frontend once it has consumed `bytes` for `id`.
+    pub fn release(&self, id: &str, bytes: usize) {
+        let mut state = self.state.lock();
+        state.total = state.total.saturating_sub(bytes);
+        let empty = match state.sessions.get_mut(id) {
+            Some(pending) => {
+                *pending = pending.saturating_sub(bytes);
+                *pending == 0
+            }
+            None => false,
+        };
+        if empty {
+            state.sessions.remove(id);
+        }
+        drop(state);
+        self.room.notify_all();
+    }
+
+    /// Bytes currently queued for the frontend; used by tests and diagnostics.
+    #[cfg(test)]
+    pub fn queued(&self) -> usize {
+        self.state.lock().total
+    }
+
+    fn fits(state: &OutputBudgetState, id: &str, bytes: usize) -> bool {
+        let total = state.total.saturating_add(bytes);
+        let session = state
+            .sessions
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+            .saturating_add(bytes);
+        total <= OUTPUT_BUDGET_TOTAL && session <= OUTPUT_BUDGET_PER_SESSION
+    }
+}
+
+impl Default for OutputBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionEventSender {
     sender: mpsc::UnboundedSender<SessionEvent>,
+    budget: Arc<OutputBudget>,
     repaint: eframe::egui::Context,
 }
 
 impl SessionEventSender {
-    pub fn channel(repaint: eframe::egui::Context) -> (Self, mpsc::UnboundedReceiver<SessionEvent>) {
+    /// Creates the event channel together with the handle the frontend needs
+    /// to release output bytes as it drains them.
+    pub fn channel(
+        repaint: eframe::egui::Context,
+    ) -> (
+        Self,
+        mpsc::UnboundedReceiver<SessionEvent>,
+        Arc<OutputBudget>,
+    ) {
         let (sender, receiver) = mpsc::unbounded_channel();
-        (Self { sender, repaint }, receiver)
+        let budget = Arc::new(OutputBudget::new());
+        (
+            Self {
+                sender,
+                budget: budget.clone(),
+                repaint,
+            },
+            receiver,
+            budget,
+        )
+    }
+
+    /// Counts `bytes` as queued for `id`, waiting while the budget is full.
+    pub fn reserve_output(&self, id: &str, bytes: usize) {
+        self.budget.reserve(id, bytes);
+    }
+
+    /// Returns queued bytes the channel never delivered.
+    pub fn release_output(&self, id: &str, bytes: usize) {
+        self.budget.release(id, bytes);
     }
 
     pub fn send(&self, event: SessionEvent) -> std::result::Result<(), mpsc::error::SendError<SessionEvent>> {
@@ -288,10 +419,21 @@ impl OutputPump {
             return;
         }
         let data = std::mem::replace(&mut self.buf, Vec::with_capacity(8192));
-        let _ = self.events.send(SessionEvent::Output {
-            id: self.id.clone(),
-            data,
-        });
+        let len = data.len();
+        // Wait for room before queueing: this is the backpressure that keeps a
+        // flooding program from growing the channel without limit.
+        self.events.reserve_output(&self.id, len);
+        if self
+            .events
+            .send(SessionEvent::Output {
+                id: self.id.clone(),
+                data,
+            })
+            .is_err()
+        {
+            // The frontend is gone, so nothing will ever release these bytes.
+            self.events.release_output(&self.id, len);
+        }
     }
 }
 
@@ -444,5 +586,54 @@ mod tests {
         assert_eq!(bytes, b"ls \xc4\xe3\xba\xc3\r".to_vec());
 
         assert!(manager.write_text("missing", "x").is_err());
+    }
+
+    #[test]
+    fn output_budget_holds_a_flooding_producer_until_the_frontend_drains() {
+        let budget = Arc::new(OutputBudget::new());
+        budget.reserve("flood", OUTPUT_BUDGET_PER_SESSION);
+        let producer = {
+            let budget = budget.clone();
+            std::thread::spawn(move || {
+                budget.reserve("flood", 1);
+                budget.release("flood", 1);
+            })
+        };
+        // The session is at its limit, so the producer must still be waiting.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!producer.is_finished());
+        budget.release("flood", OUTPUT_BUDGET_PER_SESSION);
+        producer.join().expect("producer finishes once drained");
+    }
+
+    #[test]
+    fn output_pump_stays_accounted_while_the_frontend_drains_a_flood() {
+        let (events, mut receiver, budget) =
+            SessionEventSender::channel(eframe::egui::Context::default());
+        let consumer_budget = budget.clone();
+        let consumer = std::thread::spawn(move || {
+            let mut bytes = 0_usize;
+            while let Some(event) = receiver.blocking_recv() {
+                if let SessionEvent::Output { id, data } = event {
+                    bytes = bytes.saturating_add(data.len());
+                    // The frontend releases a block once it has consumed it.
+                    consumer_budget.release(&id, data.len());
+                }
+            }
+            bytes
+        });
+
+        let chunk = vec![b'x'; 8 * 1024];
+        let chunks = OUTPUT_BUDGET_PER_SESSION / chunk.len() * 4;
+        let mut pump = OutputPump::new(events, "flood".to_string(), None);
+        for _ in 0..chunks {
+            pump.push(&chunk);
+        }
+        pump.flush();
+        drop(pump);
+
+        let received = consumer.join().expect("consumer finishes");
+        assert_eq!(received, chunk.len() * chunks);
+        assert_eq!(budget.queued(), 0);
     }
 }

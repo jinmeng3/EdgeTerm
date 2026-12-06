@@ -178,6 +178,8 @@ pub fn export_app_data(
 
 pub fn read_app_data(path: &str) -> Result<AppData> {
     require_data_file_path(path)?;
+    let len = std::fs::metadata(path)?.len();
+    ensure_import_size(path, len)?;
     let raw = std::fs::read_to_string(path)?;
     let mut data: AppData = serde_json::from_str(&raw)
         .map_err(|error| AppError::new(format!("not an EdgeTerm data file: {error}")))?;
@@ -272,6 +274,20 @@ pub fn preview_app_data_import(state: &AppState, data: &AppData) -> AppImportPre
     preview
 }
 
+/// An imported `.edgeterm` file is read whole before it is parsed, so refuse
+/// one that is too large before allocating it.
+const IMPORT_BYTES_LIMIT: u64 = 32 * 1024 * 1024;
+
+fn ensure_import_size(path: &str, len: u64) -> Result<()> {
+    if len > IMPORT_BYTES_LIMIT {
+        return Err(AppError::new(format!(
+            "EdgeTerm data file is larger than {} MiB: {path}",
+            IMPORT_BYTES_LIMIT / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 fn require_data_file_path(path: &str) -> Result<()> {
     if crate::store::is_data_file_path(Path::new(path)) {
         Ok(())
@@ -279,5 +295,19 @@ fn require_data_file_path(path: &str) -> Result<()> {
         Err(AppError::new(format!(
             "not an EdgeTerm data file: expected a .{APP_DATA_EXTENSION} file"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_import_size, IMPORT_BYTES_LIMIT};
+
+    #[test]
+    fn oversized_imports_are_refused_before_reading() {
+        assert!(ensure_import_size("data.edgeterm", IMPORT_BYTES_LIMIT).is_ok());
+
+        let error =
+            ensure_import_size("data.edgeterm", IMPORT_BYTES_LIMIT + 1).expect_err("refused");
+        assert!(error.to_string().contains("larger than 32 MiB"), "{error}");
     }
 }

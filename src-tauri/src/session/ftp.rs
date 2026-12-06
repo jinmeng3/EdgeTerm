@@ -29,11 +29,20 @@ const TRANSFER_CHUNK_SIZE: usize = 1024 * 1024;
 const ENCODING_UNKNOWN: u8 = 0;
 const ENCODING_UTF8: u8 = 1;
 const ENCODING_GBK: u8 = 2;
+/// Largest directory listing the frontend accepts. A listing longer than this
+/// is reported as an error instead of being buffered whole.
+const LISTING_BYTES_LIMIT: usize = 8 * 1024 * 1024;
+/// Entries kept for one directory; keeps the parsed listing small even when
+/// the server sends very short lines.
+const LISTING_ENTRY_LIMIT: usize = 50_000;
+const LISTING_CHUNK_BYTES: usize = 32 * 1024;
 
 pub struct FtpConnection {
     stream: FtpStream,
     home: String,
     decode_listings: Arc<AtomicBool>,
+    /// Set by the decode proxy when a listing outgrew `LISTING_BYTES_LIMIT`.
+    listing_overflow: Arc<AtomicBool>,
     /// Cleared once the server refuses MLSD as unknown or unimplemented, so
     /// later listings go straight to LIST instead of paying a passive data
     /// connection and a command round trip for a guaranteed failure.
@@ -43,9 +52,21 @@ pub struct FtpConnection {
 impl FtpConnection {
     fn listing_command<T>(&mut self, command: impl FnOnce(&mut FtpStream) -> T) -> T {
         self.decode_listings.store(true, Ordering::Release);
+        self.listing_overflow.store(false, Ordering::Release);
         let result = command(&mut self.stream);
         self.decode_listings.store(false, Ordering::Release);
         result
+    }
+
+    /// Fails the listing when the decode proxy stopped at the byte limit.
+    fn check_listing_limit(&self) -> Result<()> {
+        if self.listing_overflow.load(Ordering::Acquire) {
+            return Err(AppError::new(format!(
+                "directory listing is larger than {} MiB",
+                LISTING_BYTES_LIMIT / (1024 * 1024)
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -87,6 +108,8 @@ pub fn connect(profile: &SessionProfile) -> Result<FtpConnection> {
     let control = control_encoding_proxy(remote_control, server_encoding.clone())?;
     let decode_listings = Arc::new(AtomicBool::new(false));
     let data_decode_listings = decode_listings.clone();
+    let listing_overflow = Arc::new(AtomicBool::new(false));
+    let data_listing_overflow = listing_overflow.clone();
     let data_server_encoding = server_encoding.clone();
     let mut stream = FtpStream::connect_with_stream(control)
         .map_err(|error| {
@@ -99,6 +122,7 @@ pub fn connect(profile: &SessionProfile) -> Result<FtpConnection> {
                 passive_data_address(remote_control_peer, advertised_address),
                 data_decode_listings.load(Ordering::Acquire),
                 data_server_encoding.clone(),
+                data_listing_overflow.clone(),
             )
         });
     if use_extended_passive {
@@ -126,6 +150,7 @@ pub fn connect(profile: &SessionProfile) -> Result<FtpConnection> {
         stream,
         home,
         decode_listings,
+        listing_overflow,
         mlsd_supported: true,
     })
 }
@@ -161,6 +186,7 @@ fn connect_data(
     address: SocketAddr,
     decode_listing: bool,
     server_encoding: Arc<AtomicU8>,
+    listing_overflow: Arc<AtomicBool>,
 ) -> std::result::Result<TcpStream, FtpError> {
     let stream =
         TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).map_err(FtpError::ConnectionError)?;
@@ -169,7 +195,8 @@ fn connect_data(
         return Ok(stream);
     }
 
-    listing_decode_proxy(stream, server_encoding).map_err(FtpError::ConnectionError)
+    listing_decode_proxy(stream, server_encoding, listing_overflow)
+        .map_err(FtpError::ConnectionError)
 }
 
 fn passive_data_address(control_peer: SocketAddr, advertised_address: SocketAddr) -> SocketAddr {
@@ -248,9 +275,13 @@ fn control_encoding_proxy(
 /// Route directory data through a loopback socket so valid UTF-8 stays intact
 /// while legacy Chinese listings are converted from GBK to UTF-8. This proxy
 /// is enabled only for MLSD/LIST/NLST; RETR/STOR remain byte-for-byte binary.
+///
+/// Decoding works one line at a time so a listing of any size is never held in
+/// memory, and `LISTING_BYTES_LIMIT` stops a server that never finishes one.
 fn listing_decode_proxy(
     mut remote: TcpStream,
     server_encoding: Arc<AtomicU8>,
+    overflow: Arc<AtomicBool>,
 ) -> std::io::Result<TcpStream> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let client = TcpStream::connect(listener.local_addr()?)?;
@@ -261,16 +292,66 @@ fn listing_decode_proxy(
     std::thread::Builder::new()
         .name("edgeterm-ftp-list-decode".to_string())
         .spawn(move || {
-            let mut raw = Vec::new();
-            if remote.read_to_end(&mut raw).is_ok() {
-                let decoded = decode_protocol_bytes(&raw, &server_encoding);
-                let _ = proxy.write_all(&decoded);
-                let _ = proxy.flush();
+            let mut pending: Vec<u8> = Vec::new();
+            let mut read_bytes = 0usize;
+            loop {
+                let want = LISTING_CHUNK_BYTES.min(LISTING_BYTES_LIMIT - read_bytes);
+                if want == 0 {
+                    // One more byte tells a listing of exactly the limit from a
+                    // server that keeps sending.
+                    let mut probe = [0u8; 1];
+                    match remote.read(&mut probe) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            overflow.store(true, Ordering::Release);
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let mut chunk = [0u8; LISTING_CHUNK_BYTES];
+                let read = match remote.read(&mut chunk[..want]) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                read_bytes += read;
+                pending.extend_from_slice(&chunk[..read]);
+                while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
+                    if write_listing_line(&mut proxy, &pending[..=end], &server_encoding).is_err() {
+                        return;
+                    }
+                    pending.drain(..=end);
+                }
+                // A listing line that never ends is not a filename, so ship it
+                // now instead of buffering the rest of the listing behind it.
+                if pending.len() > LISTING_CHUNK_BYTES {
+                    if write_listing_line(&mut proxy, &pending, &server_encoding).is_err() {
+                        return;
+                    }
+                    pending.clear();
+                }
             }
+            if !pending.is_empty() {
+                let _ = write_listing_line(&mut proxy, &pending, &server_encoding);
+            }
+            let _ = proxy.flush();
             let _ = proxy.shutdown(Shutdown::Write);
         })?;
 
     Ok(client)
+}
+
+fn write_listing_line(
+    proxy: &mut TcpStream,
+    line: &[u8],
+    server_encoding: &AtomicU8,
+) -> std::io::Result<()> {
+    let decoded = decode_protocol_bytes(line, server_encoding);
+    proxy.write_all(&decoded)?;
+    proxy.flush()
 }
 
 fn decode_protocol_bytes(raw: &[u8], server_encoding: &AtomicU8) -> Vec<u8> {
@@ -436,8 +517,13 @@ fn list_directory(connection: &mut FtpConnection, path: &str) -> Result<DirListi
 
     let mlsd_entries = if connection.mlsd_supported {
         match connection.listing_command(|ftp| ftp.mlsd(None)) {
-            Ok(lines) => parse_listing(&base, &lines, FtpFile::from_mlsx_line),
+            Ok(lines) => {
+                connection.check_listing_limit()?;
+                check_listing_entries(&lines)?;
+                parse_listing(&base, &lines, FtpFile::from_mlsx_line)
+            }
             Err(error) => {
+                connection.check_listing_limit()?;
                 if mlsd_unsupported(&error) {
                     connection.mlsd_supported = false;
                 }
@@ -448,10 +534,17 @@ fn list_directory(connection: &mut FtpConnection, path: &str) -> Result<DirListi
         None
     };
     let list_entries = if mlsd_entries.is_none() {
-        connection
-            .listing_command(|ftp| ftp.list(None))
-            .ok()
-            .and_then(|lines| parse_listing(&base, &lines, |line| FtpFile::try_from(line)))
+        match connection.listing_command(|ftp| ftp.list(None)) {
+            Ok(lines) => {
+                connection.check_listing_limit()?;
+                check_listing_entries(&lines)?;
+                parse_listing(&base, &lines, |line| FtpFile::try_from(line))
+            }
+            Err(_) => {
+                connection.check_listing_limit()?;
+                None
+            }
+        }
     } else {
         None
     };
@@ -466,6 +559,17 @@ fn list_directory(connection: &mut FtpConnection, path: &str) -> Result<DirListi
         path: base,
         entries,
     })
+}
+
+/// Refuses a listing with more entries than the frontend will show before any
+/// per-entry parsing allocates.
+fn check_listing_entries(lines: &[String]) -> Result<()> {
+    if lines.len() > LISTING_ENTRY_LIMIT {
+        return Err(AppError::new(format!(
+            "directory has more than {LISTING_ENTRY_LIMIT} entries"
+        )));
+    }
+    Ok(())
 }
 
 /// A 500 / 502 reply means the server does not implement MLSD at all (vsftpd,
@@ -626,6 +730,12 @@ fn download_directory(
         cancel.check()?;
         let listing = list_directory(connection, &remote_dir)?;
         for entry in listing.entries {
+            if directories.len().saturating_add(files.len()) >= super::PLAN_ENTRY_LIMIT {
+                return Err(AppError::new(format!(
+                    "remote folder has more than {} files and folders to download",
+                    super::PLAN_ENTRY_LIMIT
+                )));
+            }
             let local_child = safe_local_child(&local_dir, &entry.name)?;
             if entry.is_dir && !entry.is_symlink {
                 directories.push(local_child.clone());
@@ -859,11 +969,13 @@ fn report_transfer_progress(progress: &TransferProgressSender, transferred: u64,
 #[cfg(test)]
 mod tests {
     use super::{
-        control_encoding_proxy, copy_in_chunks, decode_protocol_bytes, encode_control_bytes,
-        entry_from_file, mlsd_unsupported, parse_listing, passive_data_address, CancelFlag,
-        ENCODING_GBK, ENCODING_UNKNOWN, TRANSFER_CHUNK_SIZE,
+        check_listing_entries, control_encoding_proxy, copy_in_chunks, decode_protocol_bytes,
+        encode_control_bytes, entry_from_file, listing_decode_proxy, mlsd_unsupported,
+        parse_listing, passive_data_address, CancelFlag, ENCODING_GBK, ENCODING_UNKNOWN,
+        LISTING_ENTRY_LIMIT, TRANSFER_CHUNK_SIZE,
     };
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::Arc;
     use std::{io::BufRead, io::BufReader, io::Write, net::TcpListener, net::TcpStream};
     use suppaftp::list::File as FtpFile;
@@ -951,6 +1063,43 @@ mod tests {
         client.write_all("CWD 资料\r\n".as_bytes()).unwrap();
         client.flush().unwrap();
         assert_eq!(server.join().unwrap(), b"CWD \xd7\xca\xc1\xcf\r\n");
+    }
+
+    #[test]
+    fn listing_proxy_decodes_complete_lines_as_they_arrive() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(b"total 1\r\n").unwrap();
+            socket
+                .write_all(b"drwxr-xr-x 2 user group 4096 Jan 1 2026 \xd7\xca\xc1\xcf\r\n")
+                .unwrap();
+            socket.shutdown(std::net::Shutdown::Write).unwrap();
+        });
+
+        let encoding = Arc::new(AtomicU8::new(ENCODING_UNKNOWN));
+        let overflow = Arc::new(AtomicBool::new(false));
+        let remote = TcpStream::connect(address).unwrap();
+        let mut client = listing_decode_proxy(remote, encoding.clone(), overflow.clone()).unwrap();
+        let mut text = String::new();
+        client.read_to_string(&mut text).unwrap();
+
+        assert_eq!(
+            text,
+            "total 1\r\ndrwxr-xr-x 2 user group 4096 Jan 1 2026 资料\r\n"
+        );
+        assert_eq!(encoding.load(Ordering::Acquire), ENCODING_GBK);
+        assert!(!overflow.load(Ordering::Acquire));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_directory_listings_are_refused() {
+        let accepted = vec![String::new(); LISTING_ENTRY_LIMIT];
+        assert!(check_listing_entries(&accepted).is_ok());
+        let refused = vec![String::new(); LISTING_ENTRY_LIMIT + 1];
+        assert!(check_listing_entries(&refused).is_err());
     }
 
     #[test]

@@ -460,6 +460,17 @@ fn plan_copy(source: &Path, target: &Path) -> Result<CopyPlan> {
         children.sort_by_key(|child| child.file_name());
 
         for child in children {
+            if plan
+                .files
+                .len()
+                .saturating_add(plan.directories.len())
+                >= crate::session::PLAN_ENTRY_LIMIT
+            {
+                return Err(AppError::new(format!(
+                    "folder has more than {} files and folders to copy",
+                    crate::session::PLAN_ENTRY_LIMIT
+                )));
+            }
             let target_child = target_dir.join(child.file_name());
             // `DirEntry::metadata` does not follow links; `fs::metadata` does.
             let link = child.metadata()?;

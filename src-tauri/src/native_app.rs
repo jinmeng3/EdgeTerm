@@ -195,6 +195,7 @@ struct NativeTerminal {
     decoder: Option<encoding_rs::Decoder>,
     connection: Connection,
     events: Option<tokio_mpsc::UnboundedReceiver<SessionEvent>>,
+    output_budget: std::sync::Arc<crate::session::OutputBudget>,
     files: Option<Box<ftp_workspace::FtpWorkspace>>,
     status: String,
     grid_size: (u16, u16),
@@ -2141,6 +2142,43 @@ impl NativeApp {
         self.load_filer_path(path);
     }
 
+    /// Feeds one queued output block to whatever consumes it for this session.
+    ///
+    /// Every exit path here consumes the block, so the caller can release the
+    /// output budget exactly once afterwards.
+    fn consume_output(&mut self, id: &str, data: Vec<u8>) {
+        if !self
+            .terminals
+            .get(id)
+            .is_some_and(|terminal| terminal.connection != Connection::Closed)
+        {
+            return;
+        }
+        if let Some(transfer) = self
+            .xmodem
+            .get_mut(id)
+            .filter(|transfer| transfer.accepts_input())
+        {
+            let actions = transfer.protocol.ingest(&data);
+            self.apply_xmodem_actions(id, actions);
+            return;
+        }
+        if self
+            .terminals
+            .get(id)
+            .is_some_and(|terminal| terminal.tmux.is_active())
+        {
+            self.handle_terminal_output(id, data);
+            return;
+        }
+        let actions = self.zmodem.entry(id.to_owned()).or_default().ingest(&data);
+        self.apply_zmodem_actions(id, actions);
+        if self.zmodem.get(id).is_some_and(ZmodemBridge::is_active) {
+            self.zmodem_timeout
+                .insert(id.to_owned(), Instant::now() + Duration::from_secs(10));
+        }
+    }
+
     fn handle_terminal_output(&mut self, id: &str, bytes: Vec<u8>) {
         if let Some(terminal) = self.terminals.get_mut(id) {
             terminal.tmux.set_config(&terminal.config);
@@ -2305,36 +2343,11 @@ impl NativeApp {
                 processed_events += 1;
                 match event {
                     SessionEvent::Output { id, data } => {
-                        processed_output_bytes = processed_output_bytes.saturating_add(data.len());
-                        if !self
-                            .terminals
-                            .get(&id)
-                            .is_some_and(|terminal| terminal.connection != Connection::Closed)
-                        {
-                            continue;
-                        }
-                        if let Some(transfer) = self
-                            .xmodem
-                            .get_mut(&id)
-                            .filter(|transfer| transfer.accepts_input())
-                        {
-                            let actions = transfer.protocol.ingest(&data);
-                            self.apply_xmodem_actions(&id, actions);
-                            continue;
-                        }
-                        if self
-                            .terminals
-                            .get(&id)
-                            .is_some_and(|terminal| terminal.tmux.is_active())
-                        {
-                            self.handle_terminal_output(&id, data);
-                            continue;
-                        }
-                        let actions = self.zmodem.entry(id.clone()).or_default().ingest(&data);
-                        self.apply_zmodem_actions(&id, actions);
-                        if self.zmodem.get(&id).is_some_and(ZmodemBridge::is_active) {
-                            self.zmodem_timeout
-                                .insert(id, Instant::now() + Duration::from_secs(10));
+                        let bytes = data.len();
+                        processed_output_bytes = processed_output_bytes.saturating_add(bytes);
+                        self.consume_output(&id, data);
+                        if let Some(terminal) = self.terminals.get(&id) {
+                            terminal.output_budget.release(&id, bytes);
                         }
                     }
                     SessionEvent::State { id, state, message } => {
@@ -4831,6 +4844,7 @@ impl NativeApp {
                 decoder: None,
                 connection: Connection::Connecting,
                 events: None,
+                output_budget: std::sync::Arc::default(),
                 files: is_file_session.then(Box::default),
                 status: String::new(),
                 grid_size: (0, 0),
@@ -4856,8 +4870,10 @@ impl NativeApp {
             (encoding != encoding_rs::UTF_8).then(|| encoding.new_decoder_without_bom_handling());
         terminal.activity = command::CommandActivity::default();
         terminal.tmux.reset();
-        let (events, receiver) = crate::session::SessionEventSender::channel(self.ui_ctx.clone());
+        let (events, receiver, output_budget) =
+            crate::session::SessionEventSender::channel(self.ui_ctx.clone());
         terminal.events = Some(receiver);
+        terminal.output_budget = output_budget;
         if let Some(files) = &mut terminal.files {
             **files = ftp_workspace::FtpWorkspace::default();
         }
