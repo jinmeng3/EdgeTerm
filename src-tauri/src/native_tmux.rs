@@ -743,7 +743,10 @@ impl TmuxWorkspace {
         }
         let active = self.active_pane_id().filter(|pane| self.panes.get(pane).is_some_and(|pane| !pane.ready));
         let pane = active.or_else(|| self.panes.iter().find_map(|(&id, pane)| (!pane.ready).then_some(id)))?;
-        let history = self.config.scrollback_limit.min(20_000);
+        let history = self
+            .config
+            .scrollback_limit
+            .min(crate::native_preferences::MAX_TERMINAL_SCROLLBACK);
         Some((Request::Capture(pane), 4, format!(
             "capture-pane -p -e -C -J -a -q -t %{pane} ; capture-pane -p -e -C -J -S -{history} -t %{pane} ; display-message -p -t %{pane} '{MODE_FORMAT}' ; capture-pane -p -P -C -t %{pane}"
         )))

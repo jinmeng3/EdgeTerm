@@ -503,7 +503,7 @@ impl NativeApp {
         config.font_size = f32::from(self.preferences.buffer_font_size);
         config.line_height_scale = 1.2;
         config.lcd_subpixel = cfg!(windows);
-        config.scrollback_limit = self.preferences.terminal_scrollback;
+        config.scrollback_limit = self.preferences.scrollback_limit();
         config.cursor_shape = match self.preferences.cursor_style.as_str() {
             "underline" => CursorShape::Underline,
             "bar" => CursorShape::Bar,

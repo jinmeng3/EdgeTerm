@@ -2425,3 +2425,19 @@ fn footer_row_keeps_interaction_height() {
     });
 }
 
+#[test]
+fn stored_scrollback_is_clamped_to_the_supported_maximum() {
+    let mut preferences = crate::native_preferences::NativePreferences::default();
+    assert_eq!(
+        preferences.scrollback_limit(),
+        crate::native_preferences::DEFAULT_TERMINAL_SCROLLBACK,
+        "the shipped default is used as stored"
+    );
+    preferences.terminal_scrollback = 1_000_000;
+    assert_eq!(
+        preferences.scrollback_limit(),
+        crate::native_preferences::MAX_TERMINAL_SCROLLBACK,
+        "an imported or hand-edited preferences file cannot raise the limit past the cap"
+    );
+}
+

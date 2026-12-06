@@ -48,7 +48,7 @@ impl NativeSettingsPanel {
                         let width = (ui.available_width() - 26.0).max(80.0);
                         ui.add_sized(egui::vec2(width, 24.0),
                             egui::DragValue::new(&mut preferences.terminal_scrollback)
-                                .range(0..=1_000_000).speed(100.0));
+                                .range(0..=crate::native_preferences::MAX_TERMINAL_SCROLLBACK).speed(100.0));
                         ui.weak(tr("lines", "行"));
                     });
                 });

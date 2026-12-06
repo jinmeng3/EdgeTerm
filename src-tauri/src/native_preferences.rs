@@ -9,6 +9,12 @@ fn default_layout() -> LayoutNode {
     LayoutNode::leaf("main")
 }
 
+/// A scrollback line costs a full row of cells (~20 bytes per column), so the limit is a direct
+/// memory budget: 20 000 lines is about 80 MiB in a 200-column window.
+pub(crate) const MAX_TERMINAL_SCROLLBACK: usize = 20_000;
+/// Lines kept per session by default; about 16 MiB of the worst case above.
+pub(crate) const DEFAULT_TERMINAL_SCROLLBACK: usize = 4_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct NativePreferences {
@@ -48,7 +54,7 @@ impl Default for NativePreferences {
             panel_font_family: String::new(),
             buffer_font_family: String::new(),
             buffer_cjk_font_family: String::new(),
-            terminal_scrollback: 20_000,
+            terminal_scrollback: DEFAULT_TERMINAL_SCROLLBACK,
             cursor_style: "block".into(),
             cursor_blink: true,
             suggestions_enabled: false,
@@ -154,4 +160,11 @@ fn preferences_path() -> PathBuf {
             .join("EdgeTerm")
     });
     path.join("settings.json")
+}
+
+impl NativePreferences {
+    /// Clamps the stored or edited scrollback limit to the supported maximum.
+    pub(crate) fn scrollback_limit(&self) -> usize {
+        self.terminal_scrollback.min(MAX_TERMINAL_SCROLLBACK)
+    }
 }
